@@ -1,0 +1,5646 @@
+---
+title: "Pediatric Heart Transplant MCS"
+output: html_document
+date: "2026-05-20"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+#Load in the relevant R packages!
+
+library(tidyverse)
+library(lubridate)
+library(survival)
+library(coxme)
+library(tidycmprsk)
+library(cmprsk)
+library(ggsurvfit)
+library(patchwork)
+library(broom)
+library(data.table)
+library(purrr)
+library(haven)
+library(gt)
+library(gtsummary)
+library(clinfun)
+library(haven)
+
+
+conflicted::conflicts_prefer(dplyr::select)
+conflicted::conflicts_prefer(purrr::map)
+conflicted::conflicts_prefer(lubridate::year)
+conflicted::conflicts_prefer(dplyr::lag)
+conflicted::conflicts_prefer(dplyr::filter)
+conflicted::conflicts_prefer(dplyr::between)
+conflicted::conflicts_prefer(dplyr::first)
+conflicted::conflicts_prefer(dplyr::last)
+
+```
+
+
+``` {r load datasets}
+
+#Load all of the datasets!
+
+thoracic_wlhistory_data = read_sas("~/Desktop/R Project Data/2026 Q2 STAR/thoracic_wlhistory_data.sas7bdat", NULL)
+
+thoracic_data = read_sas("~/Desktop/R Project Data/2026 Q2 STAR/thoracic_data.sas7bdat", NULL)
+
+thoracic_stat1a = read_sas("~/Desktop/R Project Data/2026 Q2 STAR/thoracic_stat1a.sas7bdat", NULL)
+
+thoracic_stat1b = read_sas("~/Desktop/R Project Data/2026 Q2 STAR/thoracic_stat1b.sas7bdat", NULL)
+
+thoracic_mcs_device = read_sas("~/Desktop/R Project Data/2026 Q2 STAR/thoracic_mcs_device.sas7bdat", NULL)
+
+deceased_donor_data = read_sas("~/Desktop/R Project Data/2026 Q2 STAR/deceased_donor_data.sas7bdat", NULL)
+
+#This dataset is not part of the STAR file and must be requested separately from the OPTN. This includes the full donor match runs for heart transplant candidates from 2018 to 2025
+ptr_hrhl = read_sas("~/Desktop/R Project Data/2026 Q2 STAR/ptr_hrhl.sas7bdat", NULL)
+
+
+```
+
+
+``` {r build cohort}
+
+
+# ── STAR extract date ─────────────────────────────────────────────
+max_end_date <- thoracic_data %>%
+  mutate(END_DATE = as.Date(END_DATE)) %>%
+  summarise(max_date = max(END_DATE, na.rm = TRUE)) %>%
+  pull(max_date)
+
+cat("STAR extract date:", as.character(max_end_date), "\n")
+
+#Step 1: All pediatric HR candidates in date range ─────────────
+ped_all <- thoracic_data %>%
+  filter(WL_ORG == "HR", INIT_AGE < 18,
+         as.Date(INIT_DATE) >= mdy("03-22-2016"),
+         as.Date(INIT_DATE) <= mdy("06-30-2025")) %>%
+  mutate(
+    INIT_DATE   = as.Date(INIT_DATE),
+    END_DATE    = as.Date(END_DATE),
+    death       = as.integer(REM_CD %in% c(8, 13)),
+    transplant  = as.integer(REM_CD == 4),
+    list_year   = year(INIT_DATE),
+    follow_days = as.numeric(END_DATE - INIT_DATE)
+  ) %>%
+  dplyr::select(WL_ID_CODE, INIT_DATE, END_DATE, follow_days,
+         death, transplant, list_year, REM_CD)
+
+cat("Step 1 — All ped HR candidates in date range:",
+    nrow(ped_all), "\n")
+
+#Step 2: Exclude missing or negative follow-up
+ped_valid <- ped_all %>%
+  filter(!is.na(follow_days), follow_days >= 0)
+
+cat("Step 2 — After excluding missing/negative follow-up:",
+    nrow(ped_valid), "\n")
+cat("  Excluded:", nrow(ped_all) - nrow(ped_valid), "\n")
+
+#Step 3: Delisted candidates only
+#This step is critical because the STAR MCS file does not include patients who are still actively listed for transplant as of the data extraction date.
+
+delisted <- thoracic_data %>%
+  filter(WL_ORG == "HR", INIT_AGE < 18) %>%
+  mutate(end_date_star = as.Date(END_DATE)) %>%
+  filter(!is.na(REM_CD), end_date_star < max_end_date) %>%
+  dplyr::select(WL_ID_CODE, end_date_star)
+
+ped_delisted <- ped_valid %>%
+  inner_join(delisted, by = "WL_ID_CODE")
+
+cat("Step 3 — After excluding still-listed candidates:",
+    nrow(ped_delisted), "\n")
+cat("  Excluded (still listed):",
+    nrow(ped_valid) - nrow(ped_delisted), "\n")
+
+#Final analytic cohort
+analytic_era_2025 <- ped_delisted %>%
+  mutate(
+    event = case_when(
+      death == 1      ~ 1L,
+      transplant == 1 ~ 2L,
+      TRUE            ~ 0L
+    ),
+    event = factor(event, levels = c(0, 1, 2)),
+    era = case_when(
+      list_year %in% 2016:2018 ~ "2016-2018",
+      list_year %in% 2019:2021 ~ "2019-2021",
+      list_year %in% 2022:2025 ~ "2022-2025"
+    ),
+    era = factor(era, levels = c("2016-2018",
+                                 "2019-2021",
+                                 "2022-2025"))
+  )
+
+cat("\nFinal cohort:", nrow(analytic_era_2025), "\n")
+cat("Era distribution:\n")
+analytic_era_2025 %>% count(era) %>% print()
+
+cat("\nOutcome distribution:\n")
+analytic_era_2025 %>%
+  mutate(event_int = as.integer(as.character(event))) %>%
+  count(event_int) %>%
+  mutate(
+    label = case_when(
+      event_int == 0 ~ "Censored",
+      event_int == 1 ~ "Death/Deterioration",
+      event_int == 2 ~ "Transplant"
+    ),
+    pct = round(n / sum(n) * 100, 1)
+  ) %>%
+  print()
+
+cat("\nExclusion summary:\n")
+cat("  Total in date range:     ", nrow(ped_all), "\n")
+cat("  Excluded (follow-up):    ",
+    nrow(ped_all) - nrow(ped_valid), "\n")
+cat("  Excluded (still listed): ",
+    nrow(ped_valid) - nrow(ped_delisted), "\n")
+cat("  Final analytic cohort:   ",
+    nrow(analytic_era_2025), "\n")
+
+
+#Median follow-up time and IQR for all 6,088 candidates
+followup_summary <- analytic_era_2025 %>%
+  summarise(
+    n_candidates = n_distinct(WL_ID_CODE),
+    median_followup_days = median(follow_days, na.rm = TRUE),
+    q1_followup_days = quantile(follow_days, 0.25, na.rm = TRUE),
+    q3_followup_days = quantile(follow_days, 0.75, na.rm = TRUE)
+  )
+
+print(followup_summary)
+
+cat(
+  "Median follow-up:",
+  followup_summary$median_followup_days,
+  "days (IQR",
+  followup_summary$q1_followup_days,
+  "to",
+  followup_summary$q3_followup_days,
+  "days)\n"
+)
+
+
+
+```
+
+
+``` {r create time-varying dataset}
+
+#Function to classify the devices
+classify_device <- function(DEVICE_TYPE, LVAD_BRAND, VAD_BRAND, RVAD_BRAND,
+                            VENTRICULAR_SUPPORT, PERCU_BRAND) {
+
+  is_berlin <- (DEVICE_TYPE == "LVAD" & LVAD_BRAND == "Berlin Heart EXCOR") |
+               (DEVICE_TYPE == "RVAD" & RVAD_BRAND == "Berlin Heart EXCOR") |
+               (DEVICE_TYPE == "Non-Dischargeable VAD" & VAD_BRAND == "Berlin Heart EXCOR")
+
+  percutaneous_brands <- c(
+    "Impella 5.5",
+    "Impella Recover 5.0",
+    "Impella Recover 2.5",
+    "Impella CP",
+    "Cardiac Assist Tandem Heart"
+  )
+
+  durable_brands <- c(
+    "Heartware HVAD",
+    "HeartMate III",
+    "Heartmate III",
+    "HeartMate II",
+    "Heartmate II",
+    "Heartmate XVE",
+    "Heartmate VE",
+    "Heartmate IP",
+    "Heartsaver VAD",
+    "Jarvik 2000"
+  )
+
+  dplyr::case_when(
+
+    #Berlin Heart EXCOR
+    is_berlin & DEVICE_TYPE == "LVAD" ~
+      "Berlin Heart - Left",
+
+    is_berlin & DEVICE_TYPE == "RVAD" ~
+      "Berlin Heart - Right",
+
+    is_berlin & VENTRICULAR_SUPPORT == "Left" ~
+      "Berlin Heart - Left",
+
+    is_berlin & VENTRICULAR_SUPPORT == "Right" ~
+      "Berlin Heart - Right",
+
+    is_berlin & VENTRICULAR_SUPPORT == "Single" ~
+      "Berlin Heart - Single",
+
+
+    #Impella RP: right ventricular support
+    LVAD_BRAND == "Impella RP" |
+      VAD_BRAND == "Impella RP" |
+      RVAD_BRAND == "Impella RP" |
+      PERCU_BRAND == "Impella RP" ~
+      "Right VAD",
+
+
+    #Right/single ventricular support
+    #Recorded configuration takes precedence over device brand,
+    #including unconventional pediatric device configurations.
+
+    DEVICE_TYPE == "RVAD" ~
+      "Right VAD",
+
+    DEVICE_TYPE %in% c(
+      "Non-Dischargeable VAD",
+      "Dischargeable VAD",
+      "Percutaneous Device"
+    ) & VENTRICULAR_SUPPORT == "Right" ~
+      "Right VAD",
+
+    DEVICE_TYPE %in% c(
+      "Non-Dischargeable VAD",
+      "Dischargeable VAD",
+      "Percutaneous Device"
+    ) & VENTRICULAR_SUPPORT == "Single" ~
+      "Single VAD (SVAD)",
+
+
+    #Percutaneous LVADs
+    #Applied after right/single configuration rules.
+
+    LVAD_BRAND %in% percutaneous_brands |
+      VAD_BRAND %in% percutaneous_brands |
+      PERCU_BRAND %in% percutaneous_brands ~
+      "Percutaneous LVAD",
+
+    DEVICE_TYPE == "Percutaneous Device" &
+      VENTRICULAR_SUPPORT == "Left" ~
+      "Percutaneous LVAD",
+
+
+    #Durable LVADs
+    DEVICE_TYPE == "LVAD" &
+      LVAD_BRAND %in% durable_brands ~
+      "Durable LVAD",
+
+    DEVICE_TYPE == "Dischargeable VAD" &
+      VENTRICULAR_SUPPORT == "Left" ~
+      "Durable LVAD",
+
+
+    #Non-dischargeable LVADs
+    DEVICE_TYPE == "Non-Dischargeable VAD" &
+      VENTRICULAR_SUPPORT == "Left" ~
+      "Non-Dischargeable LVAD",
+
+    #Remaining LVAD records are classified as non-dischargeable.
+    #Includes PediMag, CentriMag, Maquet Rotaflow,
+    #Thoratec PVAD, and unspecified LVAD brands.
+
+    DEVICE_TYPE == "LVAD" ~
+      "Non-Dischargeable LVAD",
+
+
+    #ECMO
+    #VA-ECMO and unspecified ECMO provide the analytic ECMO group.
+    #VV-ECMO is assigned to Other MCS.
+
+    DEVICE_TYPE %in% c("ECMO", "VA ECMO") ~
+      "ECMO",
+
+    DEVICE_TYPE == "VV ECMO" ~
+      "Other MCS",
+
+
+    #Remaining devices
+    #Includes TAH, IABP, and other unclassified support.
+
+    TRUE ~ "Other MCS"
+  )
+}
+
+
+#Build device-row dataset
+ped_mcs_analytic <- thoracic_mcs_device %>%
+  filter(WL_ID_CODE %in% analytic_era_2025$WL_ID_CODE) %>%
+  mutate(
+    IMPLANT_DATE = as.Date(IMPLANT_DATE),
+    EXPLANT_DATE = as.Date(EXPLANT_DATE),
+    device_group = classify_device(
+      DEVICE_TYPE,
+      LVAD_BRAND,
+      VAD_BRAND,
+      RVAD_BRAND,
+      VENTRICULAR_SUPPORT,
+      PERCU_BRAND
+    )
+  )
+
+
+#Base candidates
+base_cands_2025 <- analytic_era_2025 %>%
+  dplyr::select(
+    WL_ID_CODE,
+    INIT_DATE,
+    end_day = follow_days,
+    event,
+    era,
+    list_year
+  )
+
+#Device transitions -- account for whether some devices are implanted and explanted throughout waitlisting
+device_transitions_2025 <- ped_mcs_analytic %>%
+  left_join(
+    base_cands_2025 %>%
+      dplyr::select(WL_ID_CODE, INIT_DATE),
+    by = "WL_ID_CODE"
+  ) %>%
+  mutate(
+    implant_day = as.numeric(IMPLANT_DATE - INIT_DATE),
+    explant_day = as.numeric(EXPLANT_DATE - INIT_DATE)
+  ) %>%
+  mutate(
+    implant_day = pmax(implant_day, 0)
+  ) %>%
+  filter(
+    is.na(explant_day) | explant_day > 0
+  ) %>%
+  dplyr::select(
+    WL_ID_CODE,
+    device_group,
+    implant_day,
+    explant_day
+  )
+
+
+#Episode builder
+build_tv_episodes_2025 <- function(wl_id) {
+
+  cand <- base_cands_2025 %>%
+    filter(WL_ID_CODE == wl_id)
+
+  devs <- device_transitions_2025 %>%
+    filter(WL_ID_CODE == wl_id)
+
+  end_day <- as.numeric(cand$end_day)
+
+  if (nrow(devs) == 0) {
+    return(tibble(
+      WL_ID_CODE = wl_id,
+      tstart = 0,
+      tstop = end_day,
+      event = cand$event,
+      device_bh = "No MCS",
+      era = cand$era,
+      list_year = cand$list_year
+    ))
+  }
+
+  change_pts <- sort(unique(c(
+    0,
+    devs$implant_day[devs$implant_day < end_day],
+    devs$explant_day[
+      !is.na(devs$explant_day) &
+        devs$explant_day > 0 &
+        devs$explant_day < end_day
+    ],
+    end_day
+  )))
+
+  tibble(
+    tstart = change_pts[-length(change_pts)],
+    tstop = change_pts[-1]
+  ) %>%
+    filter(tstop > tstart) %>%
+    mutate(
+      device_bh = map2_chr(tstart, tstop, function(s, e) {
+
+        mid <- (s + e) / 2
+
+        active_devs <- devs %>%
+          filter(
+            implant_day <= mid,
+            is.na(explant_day) | explant_day > mid
+          )
+
+        if (nrow(active_devs) == 0) {
+          return("No MCS")
+        }
+
+        has_ecmo <- any(
+          active_devs$device_group == "ECMO"
+        )
+
+        has_bh <- any(
+          active_devs$device_group %in% c(
+            "Berlin Heart - Left",
+            "Berlin Heart - Right",
+            "Berlin Heart - Single"
+          )
+        )
+
+        has_bivad <- any(
+          active_devs$device_group %in% c(
+            "Right VAD",
+            "Single VAD (SVAD)"
+          )
+        )
+
+        has_perc <- any(
+          active_devs$device_group == "Percutaneous LVAD"
+        )
+
+        has_ndlvad <- any(
+          active_devs$device_group == "Non-Dischargeable LVAD"
+        )
+
+        has_dlvad <- any(
+          active_devs$device_group == "Durable LVAD"
+        )
+
+        has_other <- any(
+          active_devs$device_group == "Other MCS"
+        )
+
+        dplyr::case_when(
+          has_ecmo             ~ "ECMO",
+          has_bh               ~ "Berlin Heart EXCOR",
+          has_bivad            ~ "Right/Single/Biventricular Support",
+          has_ndlvad           ~ "Non-Dischargeable LVAD",
+          has_dlvad            ~ "Durable LVAD",
+          has_perc | has_other ~ "Other MCS",
+          TRUE                 ~ "No MCS"
+        )
+      }),
+
+      is_last = tstop == end_day,
+
+      event = if_else(
+        is_last,
+        cand$event,
+        factor(0, levels = c(0, 1, 2))
+      ),
+
+      WL_ID_CODE = wl_id,
+      era = cand$era,
+      list_year = cand$list_year
+    )
+}
+
+
+#Run episode builder
+
+tv_episodes_2025 <- map_dfr(
+  base_cands_2025$WL_ID_CODE,
+  build_tv_episodes_2025
+)
+
+
+#Build cause-specific dataset
+tv_episodes_cs_2025 <- tv_episodes_2025 %>%
+  mutate(
+    device_bh = factor(
+      device_bh,
+      levels = c(
+        "No MCS",
+        "ECMO",
+        "Berlin Heart EXCOR",
+        "Right/Single/Biventricular Support",
+        "Non-Dischargeable LVAD",
+        "Durable LVAD",
+        "Other MCS"
+      )
+    ),
+
+    event = factor(
+      event,
+      levels = c(0, 1, 2)
+    ),
+
+    event_int = as.integer(as.character(event)),
+
+    event_cs = case_when(
+      event_int == 1 ~ 1L,
+      TRUE ~ 0L
+    ),
+
+    tstop = case_when(
+      tstop <= tstart ~ tstart + 0.5,
+      TRUE ~ tstop
+    ),
+
+    berlin_heart = factor(
+      if_else(
+        device_bh == "Berlin Heart EXCOR",
+        "Berlin Heart EXCOR",
+        "Other/No MCS"
+      ),
+      levels = c(
+        "Other/No MCS",
+        "Berlin Heart EXCOR"
+      )
+    ),
+
+    non_dc_lvad = factor(
+      if_else(
+        device_bh == "Non-Dischargeable LVAD",
+        "Non-Dischargeable LVAD",
+        "Other/No MCS"
+      ),
+      levels = c(
+        "Other/No MCS",
+        "Non-Dischargeable LVAD"
+      )
+    )
+  )
+
+cat(
+  "Episodes:",
+  nrow(tv_episodes_cs_2025),
+  "\n"
+)
+
+cat(
+  "Events:",
+  sum(tv_episodes_cs_2025$event_cs),
+  "\n"
+)
+
+cat("\nDevice distribution:\n")
+
+tv_episodes_cs_2025 %>%
+  count(device_bh) %>%
+  print()
+
+cat("\nEvents per patient (should be 0 or 1 only):\n")
+
+tv_episodes_cs_2025 %>%
+  group_by(WL_ID_CODE) %>%
+  summarise(
+    events_per_patient = sum(event_cs),
+    .groups = "drop"
+  ) %>%
+  count(events_per_patient) %>%
+  print()
+
+
+#Listing center
+listing_ctr <- thoracic_data %>%
+  filter(
+    WL_ORG == "HR",
+    INIT_AGE < 18
+  ) %>%
+  dplyr::select(
+    WL_ID_CODE,
+    LISTING_CTR_CODE
+  ) %>%
+  distinct()
+
+tv_episodes_cs_2025 <- tv_episodes_cs_2025 %>%
+  left_join(
+    listing_ctr,
+    by = "WL_ID_CODE"
+  )
+
+
+```
+
+
+``` {r device table}
+
+#This table makes Table S6
+
+library(dplyr)
+library(stringr)
+library(gt)
+
+device_inventory_s1 <- ped_mcs_analytic %>%
+  mutate(
+    # Cox model categories
+    model_category = case_when(
+      device_group == "ECMO" ~
+        "ECMO",
+
+      device_group %in% c(
+        "Berlin Heart - Left",
+        "Berlin Heart - Right",
+        "Berlin Heart - Single"
+      ) ~ "Berlin Heart EXCOR",
+
+      device_group %in% c(
+        "Right VAD",
+        "Single VAD (SVAD)"
+      ) ~ "Right/Single/Biventricular Support",
+
+      device_group == "Non-Dischargeable LVAD" ~
+        "Non-Dischargeable LVAD",
+
+      device_group == "Durable LVAD" ~
+        "Durable LVAD",
+
+      device_group %in% c(
+        "Percutaneous LVAD",
+        "Other MCS"
+      ) ~ "Other MCS",
+
+      TRUE ~ NA_character_
+    ),
+
+    # Extract device brand
+    device_brand = coalesce(
+      na_if(LVAD_BRAND, ""),
+      na_if(VAD_BRAND, ""),
+      na_if(RVAD_BRAND, ""),
+      na_if(PERCU_BRAND, ""),
+      na_if(DEVICE_TYPE, "")
+    ),
+
+    # Harmonize brand names
+    device_brand = case_when(
+      str_detect(device_brand, regex("Berlin Heart EXCOR", TRUE)) ~
+        "Berlin Heart EXCOR",
+
+      str_detect(device_brand, regex("PediMag", TRUE)) ~
+        "PediMag",
+
+      str_detect(device_brand, regex("CentriMag", TRUE)) ~
+        "CentriMag",
+
+      str_detect(device_brand, regex("Rotaflow", TRUE)) ~
+        "Maquet Rotaflow",
+
+      str_detect(device_brand, regex("Heartware HVAD", TRUE)) ~
+        "HeartWare HVAD",
+
+      str_detect(device_brand, regex("HeartMate III", TRUE)) ~
+        "HeartMate 3",
+
+      str_detect(device_brand, regex("HeartMate II", TRUE)) ~
+        "HeartMate II",
+
+      str_detect(
+        device_brand,
+        regex("^Other,?\\s*Specify$", TRUE)
+      ) ~ "Other/unspecified VAD",
+
+      device_brand == "TAH" ~
+        "Total artificial heart",
+
+      device_brand == "IABP" ~
+        "Intra-aortic balloon pump",
+
+      device_brand == "Cardiac Assist Tandem Heart" ~
+        "TandemHeart",
+
+      device_brand == "Cardiac Assist Protek Duo" ~
+        "ProtekDuo",
+
+      TRUE ~ device_brand
+    ),
+
+    # Recorded support configuration
+    support_configuration = case_when(
+      DEVICE_TYPE == "VV ECMO" ~ "Venovenous",
+      DEVICE_TYPE == "VA ECMO" ~ "Venoarterial",
+      DEVICE_TYPE == "ECMO" ~ "Unspecified",
+
+      device_group == "Berlin Heart - Left" ~ "Left",
+      device_group == "Berlin Heart - Right" ~ "Right",
+      device_group == "Berlin Heart - Single" ~ "Single",
+
+      device_brand == "Impella RP" ~ "Right",
+
+      VENTRICULAR_SUPPORT %in% c(
+        "Left", "Right", "Single"
+      ) ~ VENTRICULAR_SUPPORT,
+
+      DEVICE_TYPE == "LVAD" ~ "Left",
+      DEVICE_TYPE == "RVAD" ~ "Right",
+      DEVICE_TYPE == "TAH" ~ "Total artificial heart",
+      DEVICE_TYPE == "IABP" ~ "IABP",
+
+      TRUE ~ "Not specified"
+    ),
+
+    model_category = factor(
+      model_category,
+      levels = c(
+        "ECMO",
+        "Berlin Heart EXCOR",
+        "Right/Single/Biventricular Support",
+        "Non-Dischargeable LVAD",
+        "Durable LVAD",
+        "Other MCS"
+      )
+    )
+  )
+
+stopifnot(
+  !any(is.na(device_inventory_s1$model_category))
+)
+
+
+device_inventory_summary_s1 <- device_inventory_s1 %>%
+  group_by(
+    model_category,
+    device_brand,
+    support_configuration
+  ) %>%
+  summarise(
+    n_candidates = n_distinct(WL_ID_CODE),
+    n_device_records = n(),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    # Configuration ordering
+    configuration_order = case_when(
+      support_configuration == "Left" ~ 1L,
+      support_configuration == "Right" ~ 2L,
+      support_configuration == "Single" ~ 3L,
+      support_configuration == "Venoarterial" ~ 4L,
+      support_configuration == "Venovenous" ~ 5L,
+      support_configuration == "Unspecified" ~ 6L,
+      support_configuration == "Total artificial heart" ~ 7L,
+      support_configuration == "IABP" ~ 8L,
+      TRUE ~ 9L
+    ),
+
+    # Other/unspecified brands go last within each category
+    other_brand = str_detect(
+      device_brand,
+      regex(
+        "other|unspecified|unknown|not specified",
+        ignore_case = TRUE
+      )
+    ),
+
+    # Keep unspecified ECMO configuration last
+    other_brand = other_brand |
+      (
+        model_category == "ECMO" &
+        support_configuration == "Unspecified"
+      )
+  ) %>%
+  arrange(
+    model_category,
+    other_brand,
+    configuration_order,
+    desc(n_device_records),
+    device_brand
+  ) %>%
+  select(
+    model_category,
+    device_brand,
+    support_configuration,
+    n_candidates,
+    n_device_records
+  )
+
+
+#Calculate category totals ──────────────────────────────────
+
+device_category_totals_s1 <- device_inventory_s1 %>%
+  group_by(model_category) %>%
+  summarise(
+    n_candidates = n_distinct(WL_ID_CODE),
+    n_device_records = n(),
+    .groups = "drop"
+  )
+
+cat("\nCATEGORY TOTALS:\n")
+print(device_category_totals_s1, n = Inf)
+
+cat("\nDETAILED DEVICE INVENTORY:\n")
+print(device_inventory_summary_s1, n = Inf, width = Inf)
+
+
+#Build the table
+
+supplementary_table_s6 <- device_inventory_summary_s1 %>%
+  gt(
+    groupname_col = "model_category"
+  ) %>%
+  cols_label(
+    device_brand = "Device brand/type",
+    support_configuration = "Support configuration",
+    n_candidates = "Candidates, n",
+    n_device_records = "Device records, n"
+  ) %>%
+  tab_header(
+    title = "Supplementary Table S1",
+    subtitle = paste(
+      "Mechanical Circulatory Support Device Inventory",
+      "by Analytic Classification"
+    )
+  ) %>%
+  summary_rows(
+    groups = everything(),
+    columns = c(n_device_records),
+    fns = list("Total device records" = "sum"),
+    formatter = fmt_number,
+    decimals = 0
+  ) %>%
+  cols_align(
+    align = "center",
+    columns = c(
+      support_configuration,
+      n_candidates,
+      n_device_records
+    )
+  ) %>%
+  fmt_number(
+    columns = c(n_candidates, n_device_records),
+    decimals = 0
+  ) %>%
+  tab_source_note(
+    source_note = paste(
+      "MCS = mechanical circulatory support;",
+      "LVAD = left ventricular assist device;",
+      "ECMO = extracorporeal membrane oxygenation.",
+      "Categories reflect device-level classifications before",
+      "application of the time-varying hierarchy for concurrent support.",
+      "VV-ECMO was classified as Other MCS, whereas VA-ECMO",
+      "and unspecified ECMO were classified as ECMO.",
+      "Unconventional pediatric device configurations were",
+      "classified according to recorded ventricular support.",
+      "Candidate counts represent unique candidates within each",
+      "device/configuration combination and are not mutually exclusive.",
+      "Device records may include repeated or sequential support.",
+      "During simultaneous support, the Cox model prioritized ECMO,",
+      "Berlin Heart EXCOR, right/single/biventricular support,",
+      "non-dischargeable LVAD, durable LVAD, and other MCS."
+    )
+  ) %>%
+  tab_options(
+    table.font.size = px(12),
+    data_row.padding = px(4),
+    row_group.font.weight = "bold",
+    row_group.padding = px(6)
+  )
+
+# Display formatted table
+supplementary_table_s6
+
+
+stopifnot(
+  sum(device_inventory_summary_s1$n_device_records) ==
+    nrow(ped_mcs_analytic),
+
+  nrow(ped_mcs_analytic) == 3533
+)
+
+cat("\nTOTAL DEVICE RECORDS:",
+    nrow(ped_mcs_analytic), "\n")
+
+cat("UNIQUE MCS CANDIDATES:",
+    n_distinct(ped_mcs_analytic$WL_ID_CODE), "\n")
+
+
+
+```
+
+
+
+``` {r right single biv support}
+
+#Table S9
+
+library(dplyr)
+library(gt)
+
+
+vad_intervals_s2 <- ped_mcs_analytic %>%
+  left_join(
+    base_cands_2025 %>%
+      dplyr::select(WL_ID_CODE, INIT_DATE, end_day),
+    by = "WL_ID_CODE"
+  ) %>%
+  mutate(
+    implant_day = as.numeric(as.Date(IMPLANT_DATE) - INIT_DATE),
+    explant_day = as.numeric(as.Date(EXPLANT_DATE) - INIT_DATE),
+
+    support_start = pmax(implant_day, 0),
+
+    support_end = pmin(
+      coalesce(explant_day, end_day),
+      end_day
+    ),
+
+    support_side = case_when(
+      device_group == "Right VAD" ~ "Right",
+      device_group == "Single VAD (SVAD)" ~ "Single",
+
+      device_group %in% c(
+        "Non-Dischargeable LVAD",
+        "Durable LVAD",
+        "Percutaneous LVAD"
+      ) ~ "Left",
+
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  filter(
+    !is.na(support_side),
+    !is.na(support_start),
+    !is.na(support_end),
+    support_end > support_start
+  )
+
+
+
+left_intervals_s2 <- vad_intervals_s2 %>%
+  filter(support_side == "Left") %>%
+  transmute(
+    WL_ID_CODE,
+    left_start = support_start,
+    left_end = support_end
+  )
+
+right_intervals_s2 <- vad_intervals_s2 %>%
+  filter(support_side == "Right") %>%
+  transmute(
+    WL_ID_CODE,
+    right_start = support_start,
+    right_end = support_end
+  )
+
+bivad_overlaps_s2 <- right_intervals_s2 %>%
+  inner_join(
+    left_intervals_s2,
+    by = "WL_ID_CODE",
+    relationship = "many-to-many"
+  ) %>%
+  mutate(
+    overlap_start = pmax(right_start, left_start),
+    overlap_end = pmin(right_end, left_end),
+    overlap_days = overlap_end - overlap_start
+  ) %>%
+  filter(overlap_days > 0)
+
+bivad_candidates_s2 <- bivad_overlaps_s2 %>%
+  distinct(WL_ID_CODE)
+
+
+right_single_candidates_s2 <- ped_mcs_analytic %>%
+  filter(
+    device_group %in% c(
+      "Right VAD",
+      "Single VAD (SVAD)"
+    )
+  ) %>%
+  group_by(WL_ID_CODE) %>%
+  summarise(
+    has_right = any(device_group == "Right VAD"),
+    has_single = any(device_group == "Single VAD (SVAD)"),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    has_bivad = WL_ID_CODE %in%
+      bivad_candidates_s2$WL_ID_CODE,
+
+    support_subgroup = case_when(
+      has_bivad ~
+        "Concurrent biventricular VAD support",
+
+      has_single ~
+        "Single-VAD designation without confirmed BiVAD",
+
+      has_right ~
+        "Right-sided VAD without confirmed BiVAD or single-VAD designation"
+    )
+  )
+
+
+
+subgroup_counts_s2 <- right_single_candidates_s2 %>%
+  count(
+    support_subgroup,
+    name = "n_candidates"
+  ) %>%
+  mutate(
+    subgroup_order = case_when(
+      support_subgroup ==
+        "Right-sided VAD without confirmed BiVAD or single-VAD designation" ~ 1L,
+
+      support_subgroup ==
+        "Single-VAD designation without confirmed BiVAD" ~ 2L,
+
+      support_subgroup ==
+        "Concurrent biventricular VAD support" ~ 3L
+    ),
+
+    percent = round(
+      100 * n_candidates / sum(n_candidates),
+      1
+    )
+  ) %>%
+  arrange(subgroup_order) %>%
+  select(
+    support_subgroup,
+    n_candidates,
+    percent
+  )
+
+subgroup_table_s2 <- subgroup_counts_s2 %>%
+  bind_rows(
+    tibble(
+      support_subgroup = "Total",
+      n_candidates = sum(subgroup_counts_s2$n_candidates),
+      percent = 100
+    )
+  )
+
+cat("\nRIGHT/SINGLE/BIVENTRICULAR SUPPORT BREAKDOWN:\n")
+print(subgroup_table_s2, n = Inf)
+
+supplementary_table_s2 <- subgroup_table_s2 %>%
+  gt() %>%
+  cols_label(
+    support_subgroup = "Support configuration",
+    n_candidates = "Candidates, n",
+    percent = "%"
+  ) %>%
+  tab_header(
+    title = "Supplementary Table S2",
+    subtitle = paste(
+      "Clinical Breakdown of Right/Single/",
+      "Biventricular Mechanical Circulatory Support"
+    )
+  ) %>%
+  fmt_number(
+    columns = n_candidates,
+    decimals = 0
+  ) %>%
+  fmt_number(
+    columns = percent,
+    decimals = 1
+  ) %>%
+  cols_align(
+    align = "center",
+    columns = c(n_candidates, percent)
+  ) %>%
+  tab_style(
+    style = cell_text(weight = "bold"),
+    locations = cells_body(
+      rows = support_subgroup == "Total"
+    )
+  ) %>%
+  tab_source_note(
+    source_note = paste(
+      "Candidates were classified into mutually exclusive groups",
+      "according to their recorded mechanical support history.",
+      "Concurrent biventricular support was defined by overlapping",
+      "implantation intervals for right- and left-sided non-Berlin",
+      "ventricular assist devices.",
+      "Candidates with confirmed concurrent biventricular support",
+      "were assigned to that subgroup first, followed by candidates",
+      "with a registry-reported single-VAD configuration, and finally",
+      "those with right-sided VAD support.",
+      "Single-VAD represents the registry designation and does not",
+      "necessarily establish single-ventricle physiology.",
+      "Categories describe support at any time during follow-up",
+      "rather than mutually exclusive time-varying Cox-model exposures.",
+      "Berlin Heart EXCOR configurations were excluded from the",
+      "concurrent BiVAD definition."
+    )
+  ) %>%
+  tab_options(
+    table.font.size = px(12),
+    data_row.padding = px(6)
+  )
+
+#Display
+supplementary_table_s2
+
+
+stopifnot(
+  sum(subgroup_counts_s2$n_candidates) ==
+    nrow(right_single_candidates_s2),
+
+  sum(subgroup_counts_s2$percent) >= 99.8,
+  sum(subgroup_counts_s2$percent) <= 100.2
+)
+
+cat("\nTOTAL CANDIDATES:",
+    nrow(right_single_candidates_s2), "\n")
+
+cat("CONCURRENT NON-BERLIN BIVAD CANDIDATES:",
+    nrow(bivad_candidates_s2), "\n")
+
+```
+
+``` {r exploratory cox models}
+
+#This is not included in the paper and only shows what we tried before settling on the final model!
+
+# ── tidy_coxme helper ─────────────────────────────────────────────
+tidy_coxme <- function(model) {
+  coefs <- coef(model)
+  ses   <- sqrt(diag(vcov(model)))
+  tibble(
+    term    = names(coefs),
+    HR      = exp(coefs),
+    HR_low  = exp(coefs - 1.96 * ses),
+    HR_high = exp(coefs + 1.96 * ses),
+    p.value = 2 * pnorm(-abs(coefs / ses))
+  )
+}
+
+# ── Model 1: Unadjusted ───────────────────────────────────────────
+cox_unadj_2025 <- coxme(
+  Surv(follow_days,
+       as.integer(as.character(event)) == 1) ~
+    era + (1 | LISTING_CTR_CODE),
+  data = analytic_era_2025 %>%
+    left_join(listing_ctr, by = "WL_ID_CODE")
+)
+
+# ── Model 2: Berlin Heart binary ──────────────────────────────────
+cox_tv_bh_2025 <- coxme(
+  Surv(tstart, tstop, event_cs) ~
+    era + berlin_heart +
+    (1 | LISTING_CTR_CODE),
+  data = tv_episodes_cs_2025
+)
+
+# ── Model 3: Full device breakdown ────────────────────────────────
+cox_tv_bh_sep_2025 <- coxme(
+  Surv(tstart, tstop, event_cs) ~
+    era + device_bh +
+    (1 | LISTING_CTR_CODE),
+  data = tv_episodes_cs_2025
+)
+
+# ── Model 4: Non-Dischargeable LVAD binary ────────────────────────
+cox_tv_nondc_2025 <- coxme(
+  Surv(tstart, tstop, event_cs) ~
+    era + non_dc_lvad +
+    (1 | LISTING_CTR_CODE),
+  data = tv_episodes_cs_2025
+)
+
+# ── Print results ─────────────────────────────────────────────────
+cat("Model 1 — Unadjusted era HRs:\n")
+tidy_coxme(cox_unadj_2025) %>%
+  filter(grepl("^era", term)) %>%
+  mutate(across(c(HR, HR_low, HR_high),
+                ~ round(., 2)),
+         p.value = round(p.value, 4)) %>%
+  print()
+
+cat("\nModel 2 — Berlin Heart binary era HRs:\n")
+tidy_coxme(cox_tv_bh_2025) %>%
+  filter(grepl("^era", term)) %>%
+  mutate(across(c(HR, HR_low, HR_high),
+                ~ round(., 2)),
+         p.value = round(p.value, 4)) %>%
+  print()
+
+cat("\nModel 3 — Full device breakdown era HRs:\n")
+tidy_coxme(cox_tv_bh_sep_2025) %>%
+  filter(grepl("^era", term)) %>%
+  mutate(across(c(HR, HR_low, HR_high),
+                ~ round(., 2)),
+         p.value = round(p.value, 4)) %>%
+  print()
+
+cat("\nModel 3 — Device HRs:\n")
+tidy_coxme(cox_tv_bh_sep_2025) %>%
+  filter(grepl("^device_bh", term)) %>%
+  mutate(term = gsub("device_bh", "", term),
+         across(c(HR, HR_low, HR_high),
+                ~ round(., 2)),
+         p.value = round(p.value, 4)) %>%
+  print()
+
+cat("\nModel 4 — Non-Dischargeable LVAD era HRs:\n")
+tidy_coxme(cox_tv_nondc_2025) %>%
+  filter(grepl("^era", term)) %>%
+  mutate(across(c(HR, HR_low, HR_high),
+                ~ round(., 2)),
+         p.value = round(p.value, 4)) %>%
+  print()
+
+# ── Era HR comparison figure ──────────────────────────────────────
+extract_era_hrs_cox <- function(model, label) {
+  tidy_coxme(model) %>%
+    filter(grepl("^era", term)) %>%
+    mutate(
+      era   = gsub("era", "", term),
+      model = label
+    ) %>%
+    select(era, HR, HR_low, HR_high, p.value, model) %>%
+    bind_rows(tibble(
+      era     = "2016-2018", HR = 1,
+      HR_low  = 1, HR_high = 1,
+      p.value = NA, model = label
+    ))
+}
+
+hr_comparison_final <- bind_rows(
+  extract_era_hrs_cox(cox_unadj_2025,
+                      "Unadjusted"),
+  extract_era_hrs_cox(cox_tv_bh_2025,
+                      "Adjusted: Berlin Heart Binary"),
+  extract_era_hrs_cox(cox_tv_bh_sep_2025,
+                      "Adjusted: Full Device Breakdown"),
+  extract_era_hrs_cox(cox_tv_nondc_2025,
+                      "Adjusted: Non-Dischargeable LVAD")
+) %>%
+  mutate(era = factor(era, levels = c("2016-2018",
+                                      "2019-2021",
+                                      "2022-2025")))
+
+ggplot(hr_comparison_final,
+       aes(x = era, y = HR,
+           color = model, group = model)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 3) +
+  geom_errorbar(aes(ymin = HR_low, ymax = HR_high),
+                width = 0.15, alpha = 0.6) +
+  geom_hline(yintercept = 1,
+             linetype = "dashed", color = "gray40") +
+  scale_y_continuous(limits = c(0.5, 1.6),
+                     breaks = seq(0.5, 1.6, 0.1)) +
+  scale_color_manual(values = c(
+    "Unadjusted"                       = "#374e55",
+    "Adjusted: Berlin Heart Binary"    = "#b24745",
+    "Adjusted: Full Device Breakdown"  = "#df8f44",
+    "Adjusted: Non-Dischargeable LVAD" = "#00a1d5"
+  )) +
+  labs(x     = "Listing Era",
+       y     = "HR for Death/Deterioration\n(Reference: 2016-2018)",
+       color = NULL) +
+  theme_classic(base_size = 14) +
+  theme(
+    legend.position    = "bottom",
+    legend.text        = element_text(size = 12),
+    axis.title         = element_text(face = "bold",
+                                      size = 14),
+    axis.text          = element_text(size = 14),
+    panel.grid.major.y = element_line(color = "gray90",
+                                      linewidth = 0.3)
+  )
+
+# ── Device HR forest plot ─────────────────────────────────────────
+device_hrs_sep <- tidy_coxme(cox_tv_bh_sep_2025) %>%
+  filter(grepl("^device_bh", term)) %>%
+  mutate(term = gsub("device_bh", "", term)) %>%
+  rename(device = term) %>%
+  bind_rows(tibble(
+    device  = "No MCS", HR = 1,
+    HR_low  = 1, HR_high = 1,
+    p.value = NA
+  )) %>%
+  mutate(
+    device = factor(device, levels = c(
+      "No MCS",
+      "Durable LVAD",
+      "Berlin Heart EXCOR",
+      "Non-Dischargeable LVAD",
+      "Right/Single/Biventricular Support",
+      "Other MCS",
+      "ECMO"
+    )),
+    significant = case_when(
+      is.na(p.value) ~ NA,
+      TRUE           ~ p.value < 0.05
+    )
+  )
+
+ggplot(device_hrs_sep,
+       aes(x = HR, y = fct_rev(device))) +
+  geom_point(size = 3) +
+  geom_errorbarh(aes(xmin = HR_low,
+                     xmax = HR_high),
+                 height = 0.2) +
+  geom_vline(xintercept = 1,
+             linetype = "dashed", color = "gray40") +
+  scale_x_log10() +
+  labs(x = "Hazard Ratio for Death/Deterioration (Log Scale)",
+       y = "Device Type") +
+  theme_classic(base_size = 14) +
+  theme(
+    axis.title         = element_text(face = "bold",
+                                      size = 14),
+    axis.text          = element_text(size = 14),
+    panel.grid.major.y = element_line(color = "gray90",
+                                      linewidth = 0.3)
+  )
+
+```
+
+
+``` {r main cox model}
+
+covariates_2025 <- thoracic_data %>%
+  filter(WL_ORG == "HR", INIT_AGE < 18) %>%
+  mutate(
+    diagnosis = case_when(
+      TCR_DGN > 999  & TCR_DGN < 1007              ~ "Dilated Cardiomyopathy",
+      TCR_DGN > 1049 & TCR_DGN < 1100              ~ "Restrictive Cardiomyopathy",
+      TCR_DGN == 1207                               ~ "CHD - With Surgery",
+      TCR_DGN %in% c(1203, 1205, 1206)              ~ "CHD - No Surgery/Unknown",
+      TCR_DGN == 1201                               ~ "Hypertrophic Cardiomyopathy",
+      TCR_DGN >= 1100 & TCR_DGN <= 1199            ~ "Re-Heart Transplant",
+      TRUE                                          ~ "Other"
+    ),
+    diagnosis    = factor(diagnosis, levels = c(
+      "Dilated Cardiomyopathy",
+      "CHD - With Surgery",
+      "CHD - No Surgery/Unknown",
+      "Restrictive Cardiomyopathy",
+      "Hypertrophic Cardiomyopathy",
+      "Re-Heart Transplant",
+      "Other"
+    )),
+    init_wgt_kg = INIT_WGT_KG_CALC,
+    wgt_cat = factor(case_when(
+      INIT_WGT_KG_CALC < 10                          ~ "<10 kg",
+      INIT_WGT_KG_CALC >= 10 & INIT_WGT_KG_CALC < 25 ~ "10-25 kg",
+      INIT_WGT_KG_CALC >= 25                          ~ ">25 kg"),
+      levels = c("<10 kg", "10-25 kg", ">25 kg")),
+    blood_type_O = as.integer(ABO == "O"),
+    sex = factor(case_when(
+      GENDER == "M" ~ "Male",
+      GENDER == "F" ~ "Female",
+      TRUE          ~ NA_character_
+    ), levels = c("Male", "Female")),
+    race = factor(case_when(
+      ETHCAT == 1 ~ "White",
+      ETHCAT == 2 ~ "Black",
+      ETHCAT == 4 ~ "Hispanic/Latino",
+      ETHCAT == 5 ~ "Asian",
+      TRUE        ~ "Other"
+    ), levels = c("White", "Black",
+                  "Hispanic/Latino",
+                  "Asian", "Other"))
+  ) %>%
+  dplyr::select(WL_ID_CODE, INIT_AGE, init_wgt_kg, wgt_cat,
+         diagnosis, blood_type_O, sex, race,
+         LISTING_CTR_CODE)
+
+#Covariate completeness
+cat("Covariate completeness:\n")
+covariates_2025 %>%
+  filter(WL_ID_CODE %in% analytic_era_2025$WL_ID_CODE) %>%
+  summarise(
+    n          = n(),
+    pct_age    = round(mean(!is.na(INIT_AGE)) * 100, 1),
+    pct_weight = round(mean(!is.na(wgt_cat)) * 100, 1),
+    pct_diag   = round(mean(!is.na(diagnosis)) * 100, 1),
+    pct_blood  = round(mean(!is.na(blood_type_O)) * 100, 1),
+    pct_sex    = round(mean(!is.na(sex)) * 100, 1),
+    pct_race   = round(mean(!is.na(race)) * 100, 1)
+  ) %>%
+  print()
+
+cat("\nDiagnosis distribution:\n")
+covariates_2025 %>%
+  filter(WL_ID_CODE %in% analytic_era_2025$WL_ID_CODE) %>%
+  count(diagnosis) %>%
+  mutate(pct = round(n / sum(n) * 100, 1)) %>%
+  print()
+
+cat("\nWeight category distribution:\n")
+covariates_2025 %>%
+  filter(WL_ID_CODE %in% analytic_era_2025$WL_ID_CODE) %>%
+  count(wgt_cat) %>%
+  mutate(pct = round(n / sum(n) * 100, 1)) %>%
+  print()
+
+cat("\nSex distribution:\n")
+covariates_2025 %>%
+  filter(WL_ID_CODE %in% analytic_era_2025$WL_ID_CODE) %>%
+  count(sex) %>%
+  mutate(pct = round(n / sum(n) * 100, 1)) %>%
+  print()
+
+cat("\nRace distribution:\n")
+covariates_2025 %>%
+  filter(WL_ID_CODE %in% analytic_era_2025$WL_ID_CODE) %>%
+  count(race) %>%
+  mutate(pct = round(n / sum(n) * 100, 1)) %>%
+  print()
+
+cat("\nAge-weight correlation:\n")
+covariates_2025 %>%
+  filter(WL_ID_CODE %in% analytic_era_2025$WL_ID_CODE) %>%
+  summarise(r = round(cor(INIT_AGE, init_wgt_kg,
+                          use = "complete.obs"), 3)) %>%
+  print()
+
+#Join to tiem-varying episodes
+tv_episodes_full <- tv_episodes_cs_2025 %>%
+  left_join(
+    covariates_2025 %>%
+      dplyr::select(-LISTING_CTR_CODE),
+    by = "WL_ID_CODE"
+  )
+
+#full device breakdown + covariates (PRIMARY MODEL)
+cox_tv_bh_sep_full <- coxme(
+  Surv(tstart, tstop, event_cs) ~
+    era + device_bh +
+    INIT_AGE + wgt_cat + diagnosis +
+    blood_type_O + sex + race +
+    (1 | LISTING_CTR_CODE),
+  data = tv_episodes_full
+)
+
+#Print results
+cat("\nModel — era HRs:\n")
+tidy_coxme(cox_tv_bh_sep_full) %>%
+  filter(grepl("^era", term)) %>%
+  mutate(across(c(HR, HR_low, HR_high),
+                ~ round(., 2)),
+         p.value = round(p.value, 4)) %>%
+  print()
+
+cat("\nModel — device HRs:\n")
+tidy_coxme(cox_tv_bh_sep_full) %>%
+  filter(grepl("^device", term)) %>%
+  mutate(term = gsub("device_bh", "", term),
+         across(c(HR, HR_low, HR_high),
+                ~ round(., 2)),
+         p.value = round(p.value, 4)) %>%
+  print()
+
+cat("\nModel — all covariate HRs:\n")
+tidy_coxme(cox_tv_bh_sep_full) %>%
+  filter(!grepl("^era", term), !grepl("^device", term)) %>%
+  mutate(across(c(HR, HR_low, HR_high),
+                ~ round(., 2)),
+         p.value = round(p.value, 4)) %>%
+  print()
+
+#Model forest plot
+model_c_hrs <- tidy_coxme(cox_tv_bh_sep_full) %>%
+  mutate(
+    label = case_when(
+      term == "era2019-2021"                                      ~ "Era 2019-2021 vs 2016-2018",
+      term == "era2022-2025"                                      ~ "Era 2022-2025 vs 2016-2018",
+      term == "device_bhECMO"                                     ~ "ECMO vs No MCS",
+      term == "device_bhBerlin Heart EXCOR"                             ~ "Berlin Heart EXCOR vs No MCS",
+      term == "device_bhRight/Single/Biventricular Support"       ~ "Right/Single/Biventricular Support vs No MCS",
+      term == "device_bhNon-Dischargeable LVAD"                   ~ "Non-Dischargeable LVAD vs No MCS",
+      term == "device_bhDurable LVAD"                             ~ "Durable LVAD vs No MCS",
+      term == "device_bhOther MCS"                                ~ "Other MCS vs No MCS",
+      term == "INIT_AGE"                                          ~ "Age at Listing (Years)",
+      term == "wgt_cat10-25 kg"                                   ~ "Weight 10-25 kg vs <10 kg",
+      term == "wgt_cat>25 kg"                                     ~ "Weight >25 kg vs <10 kg",
+      term == "blood_type_O"                                      ~ "Blood Type O vs Non-O",
+      term == "sexFemale"                                         ~ "Female vs Male",
+      term == "raceBlack"                                         ~ "Black vs White",
+      term == "raceHispanic/Latino"                                ~ "Hispanic/Latino vs White",
+      term == "raceAsian"                                          ~ "Asian vs White",
+      term == "raceOther"                                          ~ "Other Race vs White",
+      term == "diagnosisCHD - With Surgery"                       ~ "CHD (With Surgery) vs DCM",
+      term == "diagnosisCHD - No Surgery/Unknown"                 ~ "CHD (No Surgery/Unknown) vs DCM",
+      term == "diagnosisRestrictive Cardiomyopathy"                ~ "RCM vs DCM",
+      term == "diagnosisHypertrophic Cardiomyopathy"               ~ "HCM vs DCM",
+      term == "diagnosisRe-Heart Transplant"                       ~ "Re-Transplant vs DCM",
+      term == "diagnosisOther"                                     ~ "Other vs DCM",
+      TRUE                                                        ~ term
+    ),
+    group = case_when(
+      grepl("^era", term)       ~ "Era",
+      grepl("^device", term)    ~ "Device",
+      term == "INIT_AGE"        ~ "Demographics",
+      grepl("^wgt_cat", term)   ~ "Demographics",
+      term == "blood_type_O"    ~ "Demographics",
+      term == "sexFemale"       ~ "Demographics",
+      grepl("^race", term)      ~ "Demographics",
+      grepl("^diagnosis", term) ~ "Diagnosis",
+      TRUE                      ~ "Other"
+    ),
+    group = factor(group, levels = c("Era", "Device",
+                                     "Demographics",
+                                     "Diagnosis")),
+    label = factor(label, levels = rev(c(
+      "Era 2019-2021 vs 2016-2018",
+      "Era 2022-2025 vs 2016-2018",
+      "ECMO vs No MCS",
+      "Right/Single/Biventricular Support vs No MCS",
+      "Non-Dischargeable LVAD vs No MCS",
+      "Berlin Heart EXCOR vs No MCS",
+      "Durable LVAD vs No MCS",
+      "Other MCS vs No MCS",
+      "Age at Listing (Years)",
+      "Weight 10-25 kg vs <10 kg",
+      "Weight >25 kg vs <10 kg",
+      "Blood Type O vs Non-O",
+      "Female vs Male",
+      "Black vs White",
+      "Hispanic/Latino vs White",
+      "Asian vs White",
+      "Other Race vs White",
+      "CHD (With Surgery) vs DCM",
+      "CHD (No Surgery/Unknown) vs DCM",
+      "RCM vs DCM",
+      "HCM vs DCM",
+      "Re-Transplant vs DCM",
+      "Other vs DCM"
+    ))),
+    sig_stars = case_when(
+      p.value < 0.001 ~ "***",
+      p.value < 0.01  ~ "**",
+      p.value < 0.05  ~ "*",
+      TRUE            ~ ""
+    )
+  )
+
+fig_model_c <- ggplot(model_c_hrs,
+                      aes(x = HR, y = label)) +
+  geom_point(aes(color = group, shape = group), size = 3) +
+  geom_errorbarh(aes(xmin = HR_low, xmax = HR_high,
+                     color = group),
+                 height = 0.2) +
+  geom_text(
+    aes(x     = HR_low,
+        label = paste0(
+          sprintf("%.2f (%.2f–%.2f)", HR, HR_low, HR_high),
+          " ", sig_stars)),
+    hjust  = 1.1,
+    vjust  = 0.5,
+    size   = 4,
+    color  = "black"
+  ) +
+  geom_vline(xintercept = 1,
+             linetype = "dashed", color = "gray40") +
+  facet_grid(group ~ ., scales = "free_y",
+             space = "free_y") +
+  scale_color_manual(
+    values = c(
+      "Era"          = "#374e55",
+      "Device"       = "#b24745",
+      "Demographics" = "#df8f44",
+      "Diagnosis"    = "#00a1d5"
+    ),
+    name = "Covariate Group"
+  ) +
+  scale_shape_manual(
+    values = c(
+      "Era"          = 15,
+      "Device"       = 16,
+      "Demographics" = 17,
+      "Diagnosis"    = 18
+    ),
+    name = "Covariate Group"
+  ) +
+  scale_x_continuous(
+    trans  = "log",
+    breaks = c(0.1, 0.3, 0.5, 1.0, 5.0, 10.0, 50.0),
+    labels = c("0.1", "0.3", "0.5", "1.0", "5.0", "10.0", "50.0"),
+    limits = c(0.01, 50)
+  ) +
+  labs(
+    x        = "Hazard Ratio (Log Scale)",
+    y        = NULL,
+    caption  = "* p<0.05  ** p<0.01  *** p<0.001"
+  ) +
+  theme_classic(base_size = 14) +
+  theme(
+    legend.position    = "bottom",
+    legend.title       = element_text(face = "bold", size = 13),
+    legend.text        = element_text(size = 12),
+    axis.title         = element_text(face = "bold", size = 14),
+    axis.text          = element_text(size = 13),
+    strip.text         = element_text(face = "bold", size = 12),
+    strip.background   = element_rect(fill  = "gray95",
+                                      color = "gray80"),
+    panel.grid.major.x = element_line(color = "gray90",
+                                      linewidth = 0.3),
+    plot.caption       = element_text(size = 11, hjust = 0)
+  )
+
+#This is Figure 3!
+
+print(fig_model_c)
+
+
+#This code tests for missingness of any variables in our model
+
+
+model_vars <- c(
+  "tstart",
+  "tstop",
+  "event_cs",
+  "era",
+  "device_bh",
+  "INIT_AGE",
+  "wgt_cat",
+  "diagnosis",
+  "blood_type_O",
+  "sex",
+  "race",
+  "LISTING_CTR_CODE"
+)
+
+#Candidate-level covariate missingness
+candidate_missingness <- tv_episodes_full %>%
+  distinct(
+    WL_ID_CODE,
+    INIT_AGE,
+    wgt_cat,
+    diagnosis,
+    blood_type_O,
+    sex,
+    race,
+    LISTING_CTR_CODE
+  ) %>%
+  summarise(
+    total_candidates = n(),
+    missing_age = sum(is.na(INIT_AGE)),
+    missing_weight = sum(is.na(wgt_cat)),
+    missing_diagnosis = sum(is.na(diagnosis)),
+    missing_blood_type = sum(is.na(blood_type_O)),
+    missing_sex = sum(is.na(sex)),
+    missing_race = sum(is.na(race)),
+    missing_center = sum(is.na(LISTING_CTR_CODE))
+  )
+
+cat("\nCandidate-level missingness:\n")
+print(candidate_missingness)
+
+#Missingness for every variable used in the model
+variable_missingness <- tv_episodes_full %>%
+  summarise(
+    across(
+      all_of(model_vars),
+      list(
+        n_missing = ~ sum(is.na(.)),
+        pct_missing = ~ round(mean(is.na(.)) * 100, 2)
+      )
+    )
+  ) %>%
+  pivot_longer(
+    everything(),
+    names_to = c("variable", ".value"),
+    names_pattern = "^(.*)_(n_missing|pct_missing)$"
+  )
+
+cat("\nMissingness among time-varying rows:\n")
+print(variable_missingness, n = Inf)
+
+#Identify complete cases exactly as required by the Cox model
+tv_episodes_full_cc <- tv_episodes_full %>%
+  mutate(
+    complete_for_primary_model =
+      complete.cases(across(all_of(model_vars)))
+  )
+
+#Number of time-varying rows retained and excluded
+row_counts <- tv_episodes_full_cc %>%
+  summarise(
+    total_rows = n(),
+    complete_case_rows = sum(complete_for_primary_model),
+    excluded_rows = sum(!complete_for_primary_model),
+    percent_rows_excluded =
+      round(100 * excluded_rows / total_rows, 2)
+  )
+
+cat("\nTime-varying row counts:\n")
+print(row_counts)
+
+#Number of unique candidates retained and excluded
+candidate_counts <- tv_episodes_full_cc %>%
+  group_by(WL_ID_CODE) %>%
+  summarise(
+    all_rows_complete = all(complete_for_primary_model),
+    any_row_complete = any(complete_for_primary_model),
+    .groups = "drop"
+  ) %>%
+  summarise(
+    total_candidates = n(),
+    candidates_with_complete_data = sum(any_row_complete),
+    candidates_entirely_excluded = sum(!any_row_complete),
+    percent_candidates_excluded =
+      round(100 * candidates_entirely_excluded / total_candidates, 2),
+    candidates_with_any_incomplete_row = sum(!all_rows_complete)
+  )
+
+cat("\nCandidate counts:\n")
+print(candidate_counts)
+
+#Overlap: which covariates caused candidates to be incomplete?
+candidate_missing_patterns <- tv_episodes_full %>%
+  distinct(
+    WL_ID_CODE,
+    INIT_AGE,
+    wgt_cat,
+    diagnosis,
+    blood_type_O,
+    sex,
+    race,
+    LISTING_CTR_CODE
+  ) %>%
+  mutate(
+    missing_age = is.na(INIT_AGE),
+    missing_weight = is.na(wgt_cat),
+    missing_diagnosis = is.na(diagnosis),
+    missing_blood_type = is.na(blood_type_O),
+    missing_sex = is.na(sex),
+    missing_race = is.na(race),
+    missing_center = is.na(LISTING_CTR_CODE),
+    missing_any_covariate =
+      missing_age |
+      missing_weight |
+      missing_diagnosis |
+      missing_blood_type |
+      missing_sex |
+      missing_race |
+      missing_center
+  ) %>%
+  count(
+    missing_age,
+    missing_weight,
+    missing_diagnosis,
+    missing_blood_type,
+    missing_sex,
+    missing_race,
+    missing_center,
+    missing_any_covariate,
+    sort = TRUE
+  )
+
+cat("\nCandidate-level missing-data patterns:\n")
+print(candidate_missing_patterns, n = Inf)
+
+#Verify the number of rows actually used by the fitted model
+cat("\nObservations used by fitted Cox model:\n")
+print(nobs(cox_tv_bh_sep_full))
+
+
+
+#Candidates in the full analytic cohort but absent from the TV dataset
+missing_from_tv <- analytic_era_2025 %>%
+  anti_join(
+    tv_episodes_cs_2025 %>%
+      distinct(WL_ID_CODE),
+    by = "WL_ID_CODE"
+  )
+
+cat("Candidates absent from TV episodes:", nrow(missing_from_tv), "\n")
+print(missing_from_tv)
+
+#Check whether the absent candidate had device records
+missing_from_tv_details <- missing_from_tv %>%
+  left_join(
+    thoracic_data %>%
+      filter(WL_ORG == "HR") %>%
+      transmute(
+        WL_ID_CODE,
+        INIT_DATE_raw = as.Date(INIT_DATE),
+        END_DATE_raw = as.Date(END_DATE),
+        REM_CD
+      ) %>%
+      distinct(),
+    by = "WL_ID_CODE"
+  ) %>%
+  left_join(
+    thoracic_mcs_device %>%
+      group_by(WL_ID_CODE) %>%
+      summarise(
+        n_mcs_records = n(),
+        implant_dates = paste(
+          unique(as.character(as.Date(IMPLANT_DATE))),
+          collapse = "; "
+        ),
+        explant_dates = paste(
+          unique(as.character(as.Date(EXPLANT_DATE))),
+          collapse = "; "
+        ),
+        .groups = "drop"
+      ),
+    by = "WL_ID_CODE"
+  ) %>%
+  mutate(
+    n_mcs_records = coalesce(n_mcs_records, 0L)
+  )
+
+print(missing_from_tv_details, width = Inf)
+```
+
+
+``` {r finegray analysis sensitivity}
+
+
+library(dplyr)
+library(tidyr)
+library(survival)
+library(broom)
+
+
+
+fg_covariates <- tv_episodes_full %>%
+  arrange(WL_ID_CODE, tstart) %>%
+  group_by(WL_ID_CODE) %>%
+  slice_head(n = 1) %>%
+  ungroup() %>%
+  select(
+    WL_ID_CODE,
+    LISTING_CTR_CODE,
+    INIT_AGE,
+    wgt_cat,
+    diagnosis,
+    blood_type_O,
+    sex,
+    race
+  )
+
+
+
+fg_model_data <- fg_data %>%
+  inner_join(
+    fg_covariates,
+    by = "WL_ID_CODE"
+  ) %>%
+  mutate(
+    event_fg = factor(
+      fstatus,
+      levels = c(0, 1, 2),
+      labels = c(
+        "Censored",
+        "Death/Deterioration",
+        "Transplant"
+      )
+    ),
+    device_baseline = relevel(
+      factor(device_baseline),
+      ref = "No MCS"
+    ),
+    LISTING_CTR_CODE = factor(LISTING_CTR_CODE)
+  ) %>%
+  select(
+    WL_ID_CODE,
+    ftime,
+    event_fg,
+    device_baseline,
+    era,
+    INIT_AGE,
+    wgt_cat,
+    diagnosis,
+    blood_type_O,
+    sex,
+    race,
+    LISTING_CTR_CODE
+  ) %>%
+  drop_na()
+
+cat("\n=== FINE-GRAY ANALYTIC SAMPLE ===\n")
+
+fg_model_data %>%
+  summarise(
+    n_candidates = n(),
+    death_events = sum(
+      event_fg == "Death/Deterioration"
+    ),
+    transplants = sum(
+      event_fg == "Transplant"
+    ),
+    censored = sum(
+      event_fg == "Censored"
+    ),
+    n_centers = n_distinct(LISTING_CTR_CODE)
+  ) %>%
+  print()
+
+cat("\n=== BASELINE DEVICE DISTRIBUTION ===\n")
+
+fg_model_data %>%
+  count(device_baseline, event_fg) %>%
+  print(n = Inf)
+
+
+
+fg_expanded <- survival::finegray(
+  Surv(ftime, event_fg) ~
+    WL_ID_CODE +
+    device_baseline +
+    era +
+    INIT_AGE +
+    wgt_cat +
+    diagnosis +
+    blood_type_O +
+    sex +
+    race +
+    LISTING_CTR_CODE,
+  data = fg_model_data,
+  etype = "Death/Deterioration"
+)
+
+cat("\n=== EXPANDED DATA ===\n")
+print(dim(fg_expanded))
+
+
+
+fg_fit <- survival::coxph(
+  Surv(fgstart, fgstop, fgstatus) ~
+    device_baseline +
+    era +
+    INIT_AGE +
+    wgt_cat +
+    diagnosis +
+    blood_type_O +
+    sex +
+    race +
+    cluster(LISTING_CTR_CODE),
+  data = fg_expanded,
+  weights = fgwt,
+  robust = TRUE,
+  ties = "efron"
+)
+
+cat("\n=== MODEL SUMMARY ===\n")
+print(summary(fg_fit))
+
+
+
+fg_results <- broom::tidy(
+  fg_fit,
+  exponentiate = TRUE,
+  conf.int = TRUE
+) %>%
+  filter(
+    grepl("^device_baseline", term)
+  ) %>%
+  transmute(
+    MCS = sub(
+      "^device_baseline",
+      "",
+      term
+    ),
+    sHR = round(estimate, 2),
+    CI_lower = round(conf.low, 2),
+    CI_upper = round(conf.high, 2),
+    p_value = signif(p.value, 3)
+  )
+
+cat("\n=== ADJUSTED FINE-GRAY RESULTS ===\n")
+print(fg_results, n = Inf)
+
+
+
+
+library(dplyr)
+library(ggplot2)
+library(forcats)
+
+
+fg_plot_data <- fg_results %>%
+  mutate(
+    MCS = factor(
+      MCS,
+      levels = c(
+        "ECMO",
+        "Right/Single/Biventricular Support",
+        "Non-Dischargeable LVAD",
+        "Other MCS",
+        "Berlin Heart EXCOR",
+        "Durable LVAD"
+      )
+    ),
+    label = sprintf(
+      "%.2f (%.2f–%.2f)",
+      sHR, CI_lower, CI_upper
+    ),
+    y_position = fct_rev(MCS)
+  )
+
+# Position of the estimates column
+label_x <- 5.7
+
+
+
+fig_fg_forest <- ggplot(
+  fg_plot_data,
+  aes(x = sHR, y = y_position)
+) +
+  geom_vline(
+    xintercept = 1,
+    linetype = "dashed",
+    color = "gray40",
+    linewidth = 0.6
+  ) +
+
+  geom_errorbar(
+    aes(xmin = CI_lower, xmax = CI_upper),
+    orientation = "y",
+    width = 0.18,
+    linewidth = 0.7
+  ) +
+
+  geom_point(size = 2.8) +
+
+  # Estimates in a separate right-hand column
+  geom_text(
+    aes(
+      x = label_x,
+      label = label
+    ),
+    hjust = 0,
+    size = 4.5
+  ) +
+
+  # Column heading
+  annotate(
+    "text",
+    x = label_x,
+    y = 6.6,
+    label = "Adjusted sHR (95% CI)",
+    hjust = 0,
+    fontface = "bold",
+    size = 4.5
+  ) +
+
+  scale_x_continuous(
+    limits = c(0, 8.5),
+    breaks = 0:5,
+    expand = expansion(mult = c(0.02, 0.02))
+  ) +
+
+  scale_y_discrete(
+    expand = expansion(add = c(0.5, 1))
+  ) +
+
+  labs(
+    x = "Adjusted Subdistribution Hazard Ratio",
+    y = NULL
+  ) +
+
+  coord_cartesian(clip = "off") +
+
+  theme_classic(base_size = 13) +
+
+  theme(
+    axis.title.x = element_text(size = 13),
+    axis.text.x = element_text(size = 13),
+    axis.text.y = element_text(size = 13),
+    plot.margin = margin(15, 30, 15, 15)
+  )
+
+print(fig_fg_forest)
+
+#Above is Figure S5
+
+```
+
+
+
+``` {r snapshot figures}
+
+
+library(dplyr)
+library(tidyr)
+library(purrr)
+library(ggplot2)
+library(lubridate)
+
+
+#Pediatric candidates and device records
+
+all_ped_ids <- thoracic_data %>%
+  filter(
+    WL_ORG == "HR",
+    INIT_AGE < 18
+  ) %>%
+  pull(WL_ID_CODE) %>%
+  unique()
+
+
+
+ped_mcs_snap <- thoracic_mcs_device %>%
+  filter(
+    WL_ID_CODE %in% all_ped_ids,
+    DEVICE_TYPE != "VV ECMO"
+  ) %>%
+  mutate(
+    IMPLANT_DATE = as.Date(IMPLANT_DATE),
+    EXPLANT_DATE = as.Date(EXPLANT_DATE),
+
+    device_group = classify_device(
+      DEVICE_TYPE,
+      LVAD_BRAND,
+      VAD_BRAND,
+      RVAD_BRAND,
+      VENTRICULAR_SUPPORT,
+      PERCU_BRAND
+    )
+  )
+
+
+#Candidate list
+
+ped_cands_snap <- thoracic_data %>%
+  filter(
+    WL_ORG == "HR",
+    INIT_AGE < 18,
+    as.Date(INIT_DATE) <= as.Date("2024-12-31")
+  ) %>%
+  mutate(
+    INIT_DATE = as.Date(INIT_DATE),
+    END_DATE = as.Date(END_DATE)
+  ) %>%
+  select(
+    WL_ID_CODE,
+    INIT_DATE,
+    END_DATE,
+    REM_CD
+  )
+
+
+#Status history
+
+ped_hx_snap <- thoracic_wlhistory_data %>%
+  filter(
+    WL_ID_CODE %in% ped_cands_snap$WL_ID_CODE
+  ) %>%
+  mutate(
+    CHG_DATE = as.Date(CHG_DATE)
+  ) %>%
+  left_join(
+    ped_cands_snap %>%
+      select(WL_ID_CODE, END_DATE),
+    by = "WL_ID_CODE"
+  ) %>%
+  arrange(
+    WL_ID_CODE,
+    CHG_DATE
+  ) %>%
+  group_by(WL_ID_CODE) %>%
+  mutate(
+    CHG_END_DATE = lead(CHG_DATE),
+
+    CHG_END_DATE = if_else(
+      is.na(CHG_END_DATE),
+      END_DATE,
+      CHG_END_DATE
+    )
+  ) %>%
+  ungroup()
+
+
+
+just_1a_snap <- thoracic_stat1a %>%
+  filter(
+    WL_ID_CODE %in% ped_cands_snap$WL_ID_CODE
+  ) %>%
+  mutate(
+    UPGRADE_EXTDATE = as.Date(UPGRADE_EXTDATE),
+
+    exc_1a = REQ6_CRITERIA_NOT_MET,
+
+    STATUS_JUST = case_when(
+      REQ1_CONTINUOUS_VENTILATION == 1 ~
+        "Mechanical Ventilation",
+
+      REQ3_DUCTAL_DEPENDENCY == 1 ~
+        "Ductal-Dependent Circulation",
+
+      REQ4_CHD_DIAGNOSIS == 1 ~
+        "Congenital Heart Disease",
+
+      REQ5_CIRCULATORY_DEVICE == 1 |
+        REQ2_BALLOONPUMP == 1 ~
+        "MCS",
+
+      REQ6_CRITERIA_NOT_MET == 1 ~
+        "Exception",
+
+      TRUE ~
+        "Unknown/Not Specified"
+    )
+  ) %>%
+  arrange(
+    WL_ID_CODE,
+    UPGRADE_EXTDATE,
+    desc(WLREG_AUDIT_ID_CODE)
+  ) %>%
+  distinct(
+    WL_ID_CODE,
+    UPGRADE_EXTDATE,
+    .keep_all = TRUE
+  ) %>%
+  select(
+    WL_ID_CODE,
+    UPGRADE_EXTDATE,
+    WLREG_AUDIT_ID_CODE,
+    exc_1a,
+    STATUS_JUST,
+    REQ5_CIRCULATORY_DEVICE,
+    REQ2_BALLOONPUMP
+  )
+
+
+just_1b_snap <- thoracic_stat1b %>%
+  filter(
+    WL_ID_CODE %in% ped_cands_snap$WL_ID_CODE
+  ) %>%
+  mutate(
+    UPGRADE_EXTDATE = as.Date(UPGRADE_EXTDATE),
+
+    exc_1b = REQ3_CRITERIA_NOT_MET
+  ) %>%
+  arrange(
+    WL_ID_CODE,
+    UPGRADE_EXTDATE
+  ) %>%
+  select(
+    WL_ID_CODE,
+    UPGRADE_EXTDATE,
+    exc_1b
+  )
+
+
+snapshot_dates <- seq.Date(
+  as.Date("2016-05-01"),
+  as.Date("2024-12-01"),
+  by = "month"
+)
+
+
+#Classify the devices at each of the snapshots
+
+classify_device_snapshot <- function(dt, wl_ids) {
+
+  if (length(wl_ids) == 0) {
+    return(
+      tibble(
+        WL_ID_CODE = wl_ids,
+        device_final = character()
+      )
+    )
+  }
+
+  active <- ped_mcs_snap %>%
+    filter(
+      WL_ID_CODE %in% wl_ids,
+      !is.na(IMPLANT_DATE),
+      IMPLANT_DATE <= dt,
+      is.na(EXPLANT_DATE) | EXPLANT_DATE > dt
+    )
+
+  if (nrow(active) == 0) {
+    return(
+      tibble(
+        WL_ID_CODE = wl_ids,
+        device_final = "No MCS"
+      )
+    )
+  }
+
+  result <- active %>%
+    group_by(WL_ID_CODE) %>%
+    summarise(
+      has_ecmo = any(
+        device_group == "ECMO",
+        na.rm = TRUE
+      ),
+
+      has_bh = any(
+        device_group %in% c(
+          "Berlin Heart - Left",
+          "Berlin Heart - Right",
+          "Berlin Heart - Single"
+        ),
+        na.rm = TRUE
+      ),
+
+      has_bivad = any(
+        device_group %in% c(
+          "Right VAD",
+          "Single VAD (SVAD)"
+        ),
+        na.rm = TRUE
+      ),
+
+      has_perc = any(
+        device_group == "Percutaneous LVAD",
+        na.rm = TRUE
+      ),
+
+      has_ndlvad = any(
+        device_group == "Non-Dischargeable LVAD",
+        na.rm = TRUE
+      ),
+
+      has_dlvad = any(
+        device_group == "Durable LVAD",
+        na.rm = TRUE
+      ),
+
+      has_other = any(
+        device_group == "Other MCS",
+        na.rm = TRUE
+      ),
+
+      .groups = "drop"
+    ) %>%
+    mutate(
+      device_final = case_when(
+        has_ecmo ~
+          "VA-ECMO",
+
+        has_bh ~
+          "Berlin Heart EXCOR",
+
+        has_bivad ~
+          "Right/Single/Biventricular Support",
+
+        has_ndlvad ~
+          "Non-Dischargeable LVAD",
+
+        has_dlvad ~
+          "Durable LVAD",
+
+        has_perc | has_other ~
+          "Other MCS",
+
+        TRUE ~
+          "No MCS"
+      )
+    ) %>%
+    select(
+      WL_ID_CODE,
+      device_final
+    )
+
+  tibble(
+    WL_ID_CODE = wl_ids
+  ) %>%
+    left_join(
+      result,
+      by = "WL_ID_CODE"
+    ) %>%
+    mutate(
+      device_final = replace_na(
+        device_final,
+        "No MCS"
+      )
+    )
+}
+
+
+
+get_snapshot <- function(dt) {
+
+  # Candidates active at snapshot
+
+  active <- ped_hx_snap %>%
+    filter(
+      CHG_DATE <= dt,
+      is.na(CHG_END_DATE) | CHG_END_DATE > dt,
+      !UNOS_CAND_STAT_CD %in% c(1999, 2999)
+    )
+
+  n_total <- nrow(active)
+
+  ids_1a <- active %>%
+    filter(
+      UNOS_CAND_STAT_CD == 2010
+    ) %>%
+    pull(WL_ID_CODE)
+
+  ids_1b <- active %>%
+    filter(
+      UNOS_CAND_STAT_CD == 2020
+    ) %>%
+    pull(WL_ID_CODE)
+
+  n_1a <- length(ids_1a)
+  n_1b <- length(ids_1b)
+
+  n_2 <- sum(
+    active$UNOS_CAND_STAT_CD == 2030,
+    na.rm = TRUE
+  )
+
+
+  # Latest Status 1A justification
+  # Same-day conflicts already resolved by audit ID.
+
+  just_1a_recent <- just_1a_snap %>%
+    filter(
+      WL_ID_CODE %in% ids_1a,
+      UPGRADE_EXTDATE <= dt
+    ) %>%
+    group_by(WL_ID_CODE) %>%
+    slice_max(
+      UPGRADE_EXTDATE,
+      n = 1,
+      with_ties = FALSE
+    ) %>%
+    ungroup()
+
+
+  # Latest Status 1B justification
+
+  just_1b_recent <- just_1b_snap %>%
+    filter(
+      WL_ID_CODE %in% ids_1b,
+      UPGRADE_EXTDATE <= dt
+    ) %>%
+    group_by(WL_ID_CODE) %>%
+    slice_max(
+      UPGRADE_EXTDATE,
+      n = 1,
+      with_ties = FALSE
+    ) %>%
+    ungroup()
+
+
+  # Exception counts
+
+  n_exc_1a <- sum(
+    just_1a_recent$exc_1a == 1,
+    na.rm = TRUE
+  )
+
+  n_exc_1b <- sum(
+    just_1b_recent$exc_1b == 1,
+    na.rm = TRUE
+  )
+
+
+  # Candidates whose latest Status 1A justification
+  # identifies mechanical circulatory support
+
+  mcs_ids <- just_1a_recent %>%
+    filter(
+      REQ5_CIRCULATORY_DEVICE == 1 |
+        REQ2_BALLOONPUMP == 1
+    ) %>%
+    pull(WL_ID_CODE)
+
+  n_just_mcs <- length(mcs_ids)
+
+
+  # Status 1A indication counts
+
+  indic <- just_1a_recent %>%
+    count(STATUS_JUST) %>%
+    mutate(
+      snapshot_date = dt
+    )
+
+
+  # Device classification among MCS-justified Status 1A
+
+  devices <- if (length(mcs_ids) > 0) {
+
+    classify_device_snapshot(
+      dt,
+      mcs_ids
+    ) %>%
+      count(device_final) %>%
+      rename(
+        device_group = device_final
+      ) %>%
+      mutate(
+        snapshot_date = dt
+      )
+
+  } else {
+
+    tibble(
+      device_group = character(),
+      n = integer(),
+      snapshot_date = as.Date(character())
+    )
+
+  }
+
+
+  # Snapshot summary
+
+  summary <- tibble(
+    snapshot_date = dt,
+
+    n_total = n_total,
+    n_1a = n_1a,
+    n_1b = n_1b,
+    n_2 = n_2,
+
+    prop_1a = n_1a / max(n_total, 1),
+
+    prop_exc_1a =
+      n_exc_1a / max(n_1a, 1),
+
+    prop_exc_1b =
+      n_exc_1b / max(n_1b, 1),
+
+    n_just_mcs = n_just_mcs
+  )
+
+  list(
+    summary = summary,
+    indic = indic,
+    devices = devices
+  )
+}
+
+
+
+cat("\nRunning monthly snapshots...\n")
+
+results_list <- map(
+  snapshot_dates,
+  get_snapshot
+)
+
+summary_results <- map_dfr(
+  results_list,
+  "summary"
+)
+
+indic_results <- map_dfr(
+  results_list,
+  "indic"
+)
+
+device_results <- map_dfr(
+  results_list,
+  "devices"
+)
+
+cat(
+  "Completed",
+  nrow(summary_results),
+  "monthly snapshots.\n"
+)
+
+
+cat("\n=== STATUS 1A INDICATION CATEGORIES ===\n")
+
+indic_results %>%
+  count(
+    STATUS_JUST,
+    sort = TRUE
+  ) %>%
+  print(n = Inf)
+
+
+cat("\n=== DEVICE CATEGORIES ===\n")
+
+device_results %>%
+  group_by(device_group) %>%
+  summarise(
+    total = sum(n),
+
+    avg_per_snapshot = round(
+      mean(n),
+      1
+    ),
+
+    max_per_snapshot = max(n),
+
+    .groups = "drop"
+  ) %>%
+  arrange(desc(total)) %>%
+  print(n = Inf)
+
+
+cat("\n=== VERIFY DEVICE TOTALS ===\n")
+
+device_results %>%
+  group_by(snapshot_date) %>%
+  summarise(
+    classified_candidates = sum(n),
+    .groups = "drop"
+  ) %>%
+  left_join(
+    summary_results %>%
+      select(
+        snapshot_date,
+        n_just_mcs
+      ),
+    by = "snapshot_date"
+  ) %>%
+  mutate(
+    difference =
+      classified_candidates - n_just_mcs
+  ) %>%
+  summarise(
+    snapshots_checked = n(),
+
+    max_absolute_difference = max(
+      abs(difference),
+      na.rm = TRUE
+    )
+  ) %>%
+  print()
+
+
+#MAKE THE SNAPSHOT FIGURES
+
+#Figure S1
+
+p_comp_abs <- summary_results %>%
+  pivot_longer(
+    cols = c(n_1a, n_1b, n_2),
+    names_to = "status",
+    values_to = "n"
+  ) %>%
+  mutate(
+    status = recode(
+      status,
+      n_1a = "Status 1A",
+      n_1b = "Status 1B",
+      n_2 = "Status 2"
+    )
+  ) %>%
+  ggplot(
+    aes(
+      x = snapshot_date,
+      y = n,
+      color = status
+    )
+  ) +
+  geom_line(
+    linewidth = 0.8
+  ) +
+  geom_point(
+    size = 1.5
+  ) +
+  scale_x_date(
+    date_breaks = "1 year",
+    date_labels = "%Y"
+  ) +
+  scale_color_manual(
+    values = c(
+      "Status 1A" = "#b24745",
+      "Status 1B" = "#df8f44",
+      "Status 2" = "#374e55"
+    )
+  ) +
+  labs(
+    x = NULL,
+    y = "Active Candidates",
+    color = "Status"
+  ) +
+  theme_classic(
+    base_size = 13
+  ) +
+  theme(
+    legend.position = "bottom",
+    legend.text = element_text(size = 13),
+    legend.title = element_text(
+      size = 13,
+      face = "bold"
+    ),
+    axis.text = element_text(size = 13),
+    axis.title.y = element_text(
+      size = 13,
+      face = "bold"
+    ),
+    panel.grid.major.y = element_line(
+      color = "gray90",
+      linewidth = 0.3
+    )
+  )
+
+
+#Central Illustration
+
+indication_colors <- c(
+  "MCS" = "#b24745",
+  "Congenital Heart Disease" = "#df8f44",
+  "Exception" = "#374e55",
+  "Mechanical Ventilation" = "#00a1d5",
+  "Ductal-Dependent Circulation" = "#79af97",
+  "Unknown/Not Specified" = "#6a6599",
+  "Total Status 1A" = "black"
+)
+
+
+
+p_indic <- indic_results %>%
+  filter(
+    !is.na(STATUS_JUST)
+  ) %>%
+  mutate(
+    STATUS_JUST = factor(
+      STATUS_JUST,
+      levels = c(
+        "MCS",
+        "Congenital Heart Disease",
+        "Exception",
+        "Mechanical Ventilation",
+        "Ductal-Dependent Circulation",
+        "Unknown/Not Specified"
+      )
+    )
+  ) %>%
+  ggplot(
+    aes(
+      x = snapshot_date,
+      y = n,
+      color = STATUS_JUST
+    )
+  ) +
+  geom_line(
+    linewidth = 0.8
+  ) +
+  geom_point(
+    size = 1.5
+  ) +
+  geom_line(
+    data = summary_results,
+    aes(
+      x = snapshot_date,
+      y = n_1a,
+      color = "Total Status 1A"
+    ),
+    linetype = "dashed",
+    linewidth = 1
+  ) +
+  geom_point(
+    data = summary_results,
+    aes(
+      x = snapshot_date,
+      y = n_1a,
+      color = "Total Status 1A"
+    ),
+    size = 1.5
+  ) +
+  scale_x_date(
+    date_breaks = "1 year",
+    date_labels = "%Y"
+  ) +
+  scale_color_manual(
+    values = indication_colors
+  ) +
+  labs(
+    x = NULL,
+    y = "Active Pediatric Status 1A Candidates",
+    color = "Listing Indication"
+  ) +
+  theme_classic(
+    base_size = 13
+  ) +
+  theme(
+    legend.position = "bottom",
+    legend.text = element_text(size = 13),
+    legend.title = element_text(
+      face = "bold",
+      size = 13
+    ),
+    axis.text = element_text(size = 13),
+    axis.title.y = element_text(
+      face = "bold",
+      size = 13
+    ),
+    panel.grid.major.y = element_line(
+      color = "gray90",
+      linewidth = 0.3
+    )
+  )
+
+
+#Central Illustration Continued
+
+device_colors_snap <- c(
+  "Berlin Heart EXCOR" = "#b24745",
+  "Non-Dischargeable LVAD" = "#df8f44",
+  "Durable LVAD" = "#00a1d5",
+  "VA-ECMO" = "#374e55",
+  "Right/Single/Biventricular Support" = "#6a6599",
+  "Other MCS" = "#adb6b6"
+)
+
+p_device <- device_results %>%
+  filter(
+    device_group != "No MCS"
+  ) %>%
+  mutate(
+    device_group = factor(
+      device_group,
+      levels = c(
+        "Berlin Heart EXCOR",
+        "Non-Dischargeable LVAD",
+        "Durable LVAD",
+        "VA-ECMO",
+        "Right/Single/Biventricular Support",
+        "Other MCS"
+      )
+    )
+  ) %>%
+  complete(
+    snapshot_date,
+    device_group,
+    fill = list(n = 0)
+  ) %>%
+  ggplot(
+    aes(
+      x = snapshot_date,
+      y = n,
+      color = device_group
+    )
+  ) +
+  geom_line(
+    linewidth = 0.8
+  ) +
+  geom_point(
+    size = 1.5
+  ) +
+  scale_x_date(
+    date_breaks = "1 year",
+    date_labels = "%Y"
+  ) +
+  scale_color_manual(
+    values = device_colors_snap
+  ) +
+  scale_y_continuous(
+    limits = c(0, NA)
+  ) +
+  labs(
+    x = "Date",
+    y = "Active Pediatric Status 1A Candidates Supported by MCS",
+    color = "Device Type"
+  ) +
+  theme_classic(
+    base_size = 14
+  ) +
+  theme(
+    legend.position = "bottom",
+    legend.text = element_text(size = 13),
+    legend.title = element_text(size = 13),
+    axis.text = element_text(size = 13),
+    axis.title = element_text(
+      size = 13,
+      face = "bold"
+    ),
+    panel.grid.major.y = element_line(
+      color = "gray90",
+      linewidth = 0.3
+    )
+  )
+
+
+
+print(p_comp_abs)
+print(p_indic)
+print(p_device)
+
+
+
+cat("\n=== BERLIN HEART EXCOR AT FIRST AND LAST SNAPSHOT ===\n")
+
+device_results %>%
+  filter(
+    device_group != "No MCS"
+  ) %>%
+  group_by(snapshot_date) %>%
+  mutate(
+    prop_of_mcs = n / sum(n)
+  ) %>%
+  ungroup() %>%
+  left_join(
+    summary_results %>%
+      select(
+        snapshot_date,
+        n_1a,
+        n_just_mcs
+      ),
+    by = "snapshot_date"
+  ) %>%
+  mutate(
+    prop_of_1a = n / n_1a
+  ) %>%
+  filter(
+    device_group == "Berlin Heart EXCOR",
+    snapshot_date %in% as.Date(
+      c("2016-05-01", "2024-12-01")
+    )
+  ) %>%
+  select(
+    snapshot_date,
+    n,
+    n_just_mcs,
+    n_1a,
+    prop_of_mcs,
+    prop_of_1a
+  ) %>%
+  print()
+
+
+cat("\n=== MCS JUSTIFICATION AT FIRST AND LAST SNAPSHOT ===\n")
+
+indic_results %>%
+  filter(
+    snapshot_date %in% as.Date(
+      c("2016-05-01", "2024-12-01")
+    )
+  ) %>%
+  group_by(snapshot_date) %>%
+  mutate(
+    total_with_justification = sum(n),
+    pct = 100 * n / total_with_justification
+  ) %>%
+  ungroup() %>%
+  filter(
+    STATUS_JUST == "MCS"
+  ) %>%
+  select(
+    snapshot_date,
+    n_mcs = n,
+    total_with_justification,
+    pct
+  ) %>%
+  print()
+
+
+```
+
+
+``` {r central illustration}
+
+
+library(cowplot)
+
+
+
+p1 <- p_indic +
+  labs(y = "Active Pediatric\nStatus 1A Candidates") +
+  theme(
+    legend.position = "none",
+    axis.text.x = element_text(size = 13),
+    plot.margin = margin(5, 10, 5, 10)
+  )
+
+p2 <- p_device +
+  labs(y = "Active Status 1A Candidates\nSupported by MCS") +
+  theme(
+    legend.position = "none",
+    axis.text.x = element_text(size = 13),
+    plot.margin = margin(5, 10, 5, 10)
+  )
+
+legend1 <- get_legend(
+  p_indic +
+    theme(
+      legend.position = "bottom",
+      legend.title = element_text(size = 13, face = "bold"),
+      legend.text = element_text(size = 13)
+    ) +
+    guides(color = guide_legend(nrow = 2, byrow = TRUE))
+)
+
+legend2 <- get_legend(
+  p_device +
+    theme(
+      legend.position = "bottom",
+      legend.title = element_text(size = 13, face = "bold"),
+      legend.text = element_text(size = 13)
+    ) +
+    guides(color = guide_legend(nrow = 2, byrow = TRUE))
+)
+
+# Add panel labels
+panel_a <- plot_grid(
+  p1,
+  labels = "A",
+  label_size = 18,
+  label_fontface = "bold",
+  label_x = 0.01,
+  label_y = 0.99
+)
+
+panel_b <- plot_grid(
+  p2,
+  labels = "B",
+  label_size = 18,
+  label_fontface = "bold",
+  label_x = 0.01,
+  label_y = 0.99
+)
+
+# Combine panels with their corresponding legends
+top_panel <- plot_grid(
+  panel_a,
+  legend1,
+  ncol = 1,
+  rel_heights = c(1, 0.16)
+)
+
+bottom_panel <- plot_grid(
+  panel_b,
+  legend2,
+  ncol = 1,
+  rel_heights = c(1, 0.16)
+)
+
+central_illustration <- plot_grid(
+  top_panel,
+  bottom_panel,
+  ncol = 1,
+  rel_heights = c(1, 1),
+  align = "v",
+  axis = "lr"
+)
+
+print(central_illustration)
+
+
+
+
+
+```
+
+
+``` {r cifs by mcs device type}
+
+#This is all for figure 2
+
+library(dplyr)
+library(tidyr)
+library(purrr)
+library(survival)
+library(tidycmprsk)
+library(cmprsk)
+library(ggsurvfit)
+library(ggplot2)
+library(scales)
+library(gt)
+
+
+
+status_1a_intervals <- ped_hx_snap %>%
+  filter(
+    UNOS_CAND_STAT_CD == 2010,
+    !is.na(CHG_DATE)
+  ) %>%
+  transmute(
+    WL_ID_CODE,
+    status_start = CHG_DATE,
+    status_end = CHG_END_DATE
+  )
+
+
+
+just_1a_intervals <- just_1a_snap %>%
+  filter(!is.na(UPGRADE_EXTDATE)) %>%
+  arrange(
+    WL_ID_CODE,
+    UPGRADE_EXTDATE
+  ) %>%
+  group_by(WL_ID_CODE) %>%
+  mutate(
+    just_start = UPGRADE_EXTDATE,
+    just_end = lead(UPGRADE_EXTDATE)
+  ) %>%
+  ungroup() %>%
+  mutate(
+    is_mcs = coalesce(
+      REQ5_CIRCULATORY_DEVICE == 1 |
+        REQ2_BALLOONPUMP == 1,
+      FALSE
+    )
+  )
+
+
+mcs_1a_intervals <- status_1a_intervals %>%
+  inner_join(
+    just_1a_intervals %>%
+      filter(is_mcs),
+    by = "WL_ID_CODE",
+    relationship = "many-to-many"
+  ) %>%
+  mutate(
+    qualifying_start = pmax(
+      status_start,
+      just_start
+    )
+  ) %>%
+  filter(
+    is.na(status_end) |
+      qualifying_start < status_end,
+    is.na(just_end) |
+      qualifying_start < just_end
+  )
+
+
+
+first_mcs_1a <- mcs_1a_intervals %>%
+  group_by(WL_ID_CODE) %>%
+  summarise(
+    first_mcs_1a_date = min(qualifying_start),
+    .groups = "drop"
+  )
+
+cat(
+  "\nCandidates first qualifying for Status 1A through MCS:",
+  nrow(first_mcs_1a),
+  "\n"
+)
+
+
+ped_mcs_fig2 <- ped_mcs_analytic %>%
+  filter(
+    !is.na(DEVICE_TYPE),
+    DEVICE_TYPE != "VV ECMO"
+  ) %>%
+  mutate(
+    IMPLANT_DATE = as.Date(IMPLANT_DATE),
+    EXPLANT_DATE = as.Date(EXPLANT_DATE),
+
+    device_group = classify_device(
+      DEVICE_TYPE,
+      LVAD_BRAND,
+      VAD_BRAND,
+      RVAD_BRAND,
+      VENTRICULAR_SUPPORT,
+      PERCU_BRAND
+    )
+  )
+
+
+classify_device_analytic <- function(dt, wl_ids) {
+
+  active <- ped_mcs_fig2 %>%
+    filter(
+      WL_ID_CODE %in% wl_ids,
+      !is.na(IMPLANT_DATE),
+      IMPLANT_DATE <= dt,
+      is.na(EXPLANT_DATE) | EXPLANT_DATE > dt
+    )
+
+  classified <- active %>%
+    group_by(WL_ID_CODE) %>%
+    summarise(
+      has_ecmo = any(
+        device_group == "ECMO",
+        na.rm = TRUE
+      ),
+
+      has_bh = any(
+        device_group %in% c(
+          "Berlin Heart - Left",
+          "Berlin Heart - Right",
+          "Berlin Heart - Single"
+        ),
+        na.rm = TRUE
+      ),
+
+      has_bivad = any(
+        device_group %in% c(
+          "Right VAD",
+          "Single VAD (SVAD)"
+        ),
+        na.rm = TRUE
+      ),
+
+      has_ndlvad = any(
+        device_group == "Non-Dischargeable LVAD",
+        na.rm = TRUE
+      ),
+
+      has_dlvad = any(
+        device_group == "Durable LVAD",
+        na.rm = TRUE
+      ),
+
+      has_perc = any(
+        device_group == "Percutaneous LVAD",
+        na.rm = TRUE
+      ),
+
+      has_other = any(
+        device_group == "Other MCS",
+        na.rm = TRUE
+      ),
+
+      .groups = "drop"
+    ) %>%
+    mutate(
+      device_final = case_when(
+        has_ecmo ~
+          "VA-ECMO",
+
+        has_bh ~
+          "Berlin Heart EXCOR",
+
+        has_bivad ~
+          "Right/Single/Biventricular Support",
+
+        has_ndlvad ~
+          "Non-Dischargeable LVAD",
+
+        has_dlvad ~
+          "Durable LVAD",
+
+        has_perc | has_other ~
+          "Other MCS",
+
+        TRUE ~
+          "No MCS"
+      )
+    ) %>%
+    select(
+      WL_ID_CODE,
+      device_final
+    )
+
+  tibble(
+    WL_ID_CODE = wl_ids
+  ) %>%
+    left_join(
+      classified,
+      by = "WL_ID_CODE"
+    ) %>%
+    mutate(
+      device_final = replace_na(
+        device_final,
+        "No MCS"
+      )
+    )
+}
+
+
+device_at_mcs_1a <- first_mcs_1a %>%
+  mutate(
+    device_final = map2_chr(
+      WL_ID_CODE,
+      first_mcs_1a_date,
+      ~ classify_device_analytic(
+        dt = .y,
+        wl_ids = .x
+      ) %>%
+        pull(device_final)
+    )
+  ) %>%
+  select(
+    WL_ID_CODE,
+    device_group = device_final
+  )
+
+
+device_levels <- c(
+  "VA-ECMO",
+  "Berlin Heart EXCOR",
+  "Right/Single/Biventricular Support",
+  "Non-Dischargeable LVAD",
+  "Durable LVAD",
+  "Other MCS"
+)
+
+mcs_1a_cohort <- analytic_era_2025 %>%
+  inner_join(
+    first_mcs_1a,
+    by = "WL_ID_CODE"
+  ) %>%
+  inner_join(
+    device_at_mcs_1a,
+    by = "WL_ID_CODE"
+  ) %>%
+  mutate(
+    time_1a = as.numeric(
+      END_DATE - first_mcs_1a_date
+    ),
+
+    event = case_when(
+      death == 1 ~ 1L,
+      transplant == 1 ~ 2L,
+      TRUE ~ 0L
+    ),
+
+    event = factor(
+      event,
+      levels = c(0, 1, 2)
+    ),
+
+    device_group = factor(
+      device_group,
+      levels = device_levels
+    )
+  ) %>%
+  filter(
+    !is.na(time_1a),
+    time_1a >= 0,
+    !is.na(device_group)
+  ) %>%
+  droplevels()
+
+
+cat("\n=== FIGURE 2 COHORT ===\n")
+
+cat(
+  "Final analytic cohort:",
+  nrow(mcs_1a_cohort),
+  "\n"
+)
+
+cat(
+  "Unique candidates:",
+  n_distinct(mcs_1a_cohort$WL_ID_CODE),
+  "\n"
+)
+
+mcs_1a_cohort %>%
+  count(device_group, sort = TRUE) %>%
+  print(n = Inf)
+
+
+cat("\n=== COHORT FLOW ===\n")
+
+tibble(
+  stage = c(
+    "First MCS-based Status 1A",
+    "Present in analytic cohort",
+    "Active device at first qualification",
+    "Final analytic cohort"
+  ),
+
+  n = c(
+    nrow(first_mcs_1a),
+
+    nrow(
+      inner_join(
+        analytic_era_2025,
+        first_mcs_1a,
+        by = "WL_ID_CODE"
+      )
+    ),
+
+    device_at_mcs_1a %>%
+      filter(device_group != "No MCS") %>%
+      nrow(),
+
+    nrow(mcs_1a_cohort)
+  )
+) %>%
+  print()
+
+
+stopifnot(
+  nrow(mcs_1a_cohort) ==
+    n_distinct(mcs_1a_cohort$WL_ID_CODE)
+)
+
+
+cat("\n=== DEVICE-SPECIFIC OUTCOMES ===\n")
+
+mcs_1a_cohort %>%
+  mutate(
+    event_int = as.integer(as.character(event))
+  ) %>%
+  group_by(device_group) %>%
+  summarise(
+    n = n(),
+
+    n_death = sum(event_int == 1),
+
+    n_transplant = sum(event_int == 2),
+
+    pct_death = round(
+      100 * n_death / n,
+      1
+    ),
+
+    pct_transplant = round(
+      100 * n_transplant / n,
+      1
+    ),
+
+    median_followup = median(
+      time_1a,
+      na.rm = TRUE
+    ),
+
+    .groups = "drop"
+  ) %>%
+  print(n = Inf)
+
+
+cif_mcs <- tidycmprsk::cuminc(
+  Surv(time_1a, event) ~ device_group,
+  data = mcs_1a_cohort
+)
+
+cif_direct <- cmprsk::cuminc(
+  ftime = mcs_1a_cohort$time_1a,
+
+  fstatus = as.integer(
+    as.character(mcs_1a_cohort$event)
+  ),
+
+  group = mcs_1a_cohort$device_group,
+
+  cencode = 0
+)
+
+
+pval_death <- cif_direct$Tests[1, 2]
+pval_tx <- cif_direct$Tests[2, 2]
+
+format_gray_p <- function(p) {
+  if (is.na(p)) {
+    return("Gray's p unavailable")
+  }
+
+  if (p < 0.001) {
+    return("Gray's p < 0.001")
+  }
+
+  sprintf("Gray's p = %.3f", p)
+}
+
+pval_text_death <- format_gray_p(pval_death)
+pval_text_tx <- format_gray_p(pval_tx)
+
+cat("\n=== GRAY'S TESTS ===\n")
+
+cat(
+  "Death/deterioration:",
+  pval_text_death,
+  "\n"
+)
+
+cat(
+  "Transplantation:",
+  pval_text_tx,
+  "\n"
+)
+
+
+device_colors_cif <- c(
+  "VA-ECMO" = "#374e55",
+
+  "Berlin Heart EXCOR" = "#b24745",
+
+  "Right/Single/Biventricular Support" = "#6a6599",
+
+  "Non-Dischargeable LVAD" = "#df8f44",
+
+  "Durable LVAD" = "#00a1d5",
+
+  "Other MCS" = "#79AF97FF"
+)
+
+options(
+  "ggsurvfit.switch-color-linetype" = FALSE
+)
+
+fig_death <- cif_mcs %>%
+  ggcuminc(
+    outcome = "1",
+    linewidth = 1.2
+  ) +
+
+  add_confidence_interval() +
+
+  scale_color_manual(
+    values = device_colors_cif,
+    name = "Device Type",
+    breaks = device_levels
+  ) +
+
+  scale_fill_manual(
+    values = device_colors_cif,
+    name = "Device Type",
+    breaks = device_levels
+  ) +
+
+  scale_y_continuous(
+    limits = c(0, 0.55),
+    labels = scales::percent,
+    expand = c(0.01, 0)
+  ) +
+
+  scale_x_continuous(
+    limits = c(0, 90),
+    breaks = seq(0, 90, 15),
+    expand = expansion(
+      mult = c(0.02, 0.02)
+    )
+  ) +
+
+  annotate(
+    "text",
+    x = 85,
+    y = 0.52,
+    label = pval_text_death,
+    size = 4.5,
+    hjust = 1
+  ) +
+
+  labs(
+    x = "Days from First MCS-Based Status 1A Qualification",
+
+    y = paste0(
+      "Cumulative Incidence of\n",
+      "Death/Deterioration"
+    ),
+
+    title = "A"
+  ) +
+
+  guides(
+    color = guide_legend(
+      nrow = 2,
+      byrow = TRUE
+    ),
+
+    fill = guide_legend(
+      nrow = 2,
+      byrow = TRUE
+    )
+  ) +
+
+  theme_classic(
+    base_size = 13
+  ) +
+
+  theme(
+    plot.title = element_text(
+      face = "bold",
+      size = 13,
+      hjust = 0
+    ),
+
+    plot.title.position = "plot",
+
+    legend.title = element_text(
+      size = 13,
+      face = "bold"
+    ),
+
+    legend.text = element_text(
+      size = 13
+    ),
+
+    legend.position = "bottom",
+
+    axis.text = element_text(
+      size = 13
+    ),
+
+    axis.title = element_text(
+      face = "bold",
+      size = 13
+    ),
+
+    panel.grid.major.y = element_line(
+      color = "gray90",
+      linewidth = 0.3
+    )
+  ) +
+
+  add_risktable(
+    times = seq(0, 90, 15),
+
+    size = 4.5,
+
+    risktable_stats = c(
+      "{n.risk}",
+      "{n.event}"
+    ),
+
+    theme = theme_risktable_default(
+      axis.text.y.size = 13,
+      plot.title.size = 13
+    )
+  ) +
+
+  add_risktable_strata_symbol(
+    symbol = "\u2014",
+    size = 20
+  )
+
+print(fig_death)
+
+
+fig_tx <- cif_mcs %>%
+  ggcuminc(
+    outcome = "2",
+    linewidth = 1.2
+  ) +
+
+  add_confidence_interval() +
+
+  scale_color_manual(
+    values = device_colors_cif,
+    name = "Device Type",
+    breaks = device_levels
+  ) +
+
+  scale_fill_manual(
+    values = device_colors_cif,
+    name = "Device Type",
+    breaks = device_levels
+  ) +
+
+  scale_y_continuous(
+    limits = c(0, 1.05),
+    labels = scales::percent,
+    expand = c(0.01, 0)
+  ) +
+
+  scale_x_continuous(
+    limits = c(0, 90),
+    breaks = seq(0, 90, 15),
+    expand = expansion(
+      mult = c(0.02, 0.02)
+    )
+  ) +
+
+  annotate(
+    "text",
+    x = 85,
+    y = 1.0,
+    label = pval_text_tx,
+    size = 4.5,
+    hjust = 1
+  ) +
+
+  labs(
+    x = "Days from First MCS-Based Status 1A Qualification",
+
+    y = paste0(
+      "Cumulative Incidence of\n",
+      "Transplantation"
+    ),
+
+    title = "B"
+  ) +
+
+  guides(
+    color = guide_legend(
+      nrow = 2,
+      byrow = TRUE
+    ),
+
+    fill = guide_legend(
+      nrow = 2,
+      byrow = TRUE
+    )
+  ) +
+
+  theme_classic(
+    base_size = 13
+  ) +
+
+  theme(
+    plot.title = element_text(
+      face = "bold",
+      size = 13,
+      hjust = 0
+    ),
+
+    plot.title.position = "plot",
+
+    legend.title = element_text(
+      size = 13,
+      face = "bold"
+    ),
+
+    legend.text = element_text(
+      size = 13
+    ),
+
+    legend.position = "bottom",
+
+    axis.text = element_text(
+      size = 13
+    ),
+
+    axis.title = element_text(
+      face = "bold",
+      size = 13
+    ),
+
+    panel.grid.major.y = element_line(
+      color = "gray90",
+      linewidth = 0.3
+    )
+  ) +
+
+  add_risktable(
+    times = seq(0, 90, 15),
+
+    size = 4.5,
+
+    risktable_stats = c(
+      "{n.risk}",
+      "{n.event}"
+    ),
+
+    theme = theme_risktable_default(
+      axis.text.y.size = 13,
+      plot.title.size = 13
+    )
+  ) +
+
+  add_risktable_strata_symbol(
+    symbol = "\u2014",
+    size = 20
+  )
+
+print(fig_tx)
+
+
+
+cif_90 <- ggsurvfit::tidy_cuminc(
+  cif_mcs,
+  times = 90
+) %>%
+  filter(
+    outcome %in% c("1", "2"),
+    time == 90
+  ) %>%
+  mutate(
+    outcome = recode(
+      outcome,
+      "1" = "Death/Deterioration",
+      "2" = "Transplantation"
+    ),
+    estimate_pct = 100 * estimate,
+    lower_pct = 100 * conf.low,
+    upper_pct = 100 * conf.high
+  )
+
+cat("\n=== 90-DAY CUMULATIVE INCIDENCE ===\n")
+
+cif_90 %>%
+  select(
+    outcome,
+    strata,
+    estimate_pct,
+    lower_pct,
+    upper_pct
+  ) %>%
+  arrange(
+    outcome,
+    desc(estimate_pct)
+  ) %>%
+  print(n = Inf)
+
+#Table S12
+
+results_table_fig2 <- cif_90 %>%
+  mutate(
+    ci = sprintf(
+      "%.1f%% (%.1f–%.1f)",
+      estimate_pct,
+      lower_pct,
+      upper_pct
+    )
+  ) %>%
+  select(
+    outcome,
+    strata,
+    ci
+  ) %>%
+  pivot_wider(
+    names_from = outcome,
+    values_from = ci
+  ) %>%
+  mutate(
+    strata = factor(
+      strata,
+      levels = device_levels
+    )
+  ) %>%
+  arrange(strata) %>%
+  gt() %>%
+  cols_label(
+    strata = "Device Type",
+
+    `Death/Deterioration` =
+      "Death/Deterioration",
+
+    Transplantation =
+      "Transplantation"
+  ) %>%
+  tab_header(
+    title = "90-Day Cumulative Incidence by MCS Device Type",
+
+    subtitle = paste0(
+      "From first MCS-based Status 1A qualification; ",
+      "N = ",
+      nrow(mcs_1a_cohort)
+    )
+  ) %>%
+  tab_source_note(
+    source_note = paste0(
+      "Estimates are cumulative incidence percentages ",
+      "with pointwise 95% confidence intervals. ",
+      "Death/deterioration and transplantation were ",
+      "treated as competing events."
+    )
+  )
+
+results_table_fig2
+
+
+```
+
+
+
+``` {r era cifs}
+
+#Figure S4 and Table S11
+
+library(dplyr)
+library(tidyr)
+library(purrr)
+library(lubridate)
+library(survival)
+library(tidycmprsk)
+library(cmprsk)
+library(ggplot2)
+library(gt)
+
+indications_to_plot <- c(
+  "MCS", "Congenital Heart Disease", "Mechanical Ventilation",
+  "Ductal-Dependent Circulation", "Exception"
+)
+
+indications_combined <- c("All Initial Status 1A", indications_to_plot)
+era_levels <- c("2016-2018", "2019-2021", "2022-2025")
+
+era_colors <- c(
+  "2016-2018" = "#374e55",
+  "2019-2021" = "#df8f44",
+  "2022-2025" = "#b24745"
+)
+
+
+initial_status_1a <- thoracic_wlhistory_data %>%
+  filter(WL_ID_CODE %in% analytic_era_2025$WL_ID_CODE) %>%
+  mutate(CHG_DATE = as.Date(CHG_DATE)) %>%
+  filter(!is.na(CHG_DATE)) %>%
+  arrange(WL_ID_CODE, CHG_DATE) %>%
+  group_by(WL_ID_CODE) %>%
+  slice_head(n = 1) %>%
+  ungroup() %>%
+  filter(UNOS_CAND_STAT_CD == 2010) %>%
+  transmute(WL_ID_CODE, first_1a_date = CHG_DATE)
+
+
+
+just_1a_era <- thoracic_stat1a %>%
+  filter(WL_ID_CODE %in% initial_status_1a$WL_ID_CODE) %>%
+  mutate(
+    UPGRADE_EXTDATE = as.Date(UPGRADE_EXTDATE),
+    STATUS_JUST = case_when(
+      REQ1_CONTINUOUS_VENTILATION == 1 ~ "Mechanical Ventilation",
+      REQ3_DUCTAL_DEPENDENCY == 1 ~ "Ductal-Dependent Circulation",
+      REQ4_CHD_DIAGNOSIS == 1 ~ "Congenital Heart Disease",
+      REQ5_CIRCULATORY_DEVICE == 1 | REQ2_BALLOONPUMP == 1 ~ "MCS",
+      REQ6_CRITERIA_NOT_MET == 1 ~ "Exception",
+      TRUE ~ "Unknown/Not Specified"
+    )
+  ) %>%
+  filter(!is.na(UPGRADE_EXTDATE)) %>%
+  arrange(WL_ID_CODE, UPGRADE_EXTDATE, desc(WLREG_AUDIT_ID_CODE)) %>%
+  distinct(WL_ID_CODE, UPGRADE_EXTDATE, .keep_all = TRUE)
+
+
+
+just_at_listing_all <- just_1a_era %>%
+  inner_join(initial_status_1a, by = "WL_ID_CODE") %>%
+  filter(UPGRADE_EXTDATE <= first_1a_date) %>%
+  group_by(WL_ID_CODE) %>%
+  slice_max(UPGRADE_EXTDATE, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  select(WL_ID_CODE, STATUS_JUST)
+
+
+
+all_1a_base <- analytic_era_2025 %>%
+  inner_join(initial_status_1a, by = "WL_ID_CODE") %>%
+  left_join(just_at_listing_all, by = "WL_ID_CODE") %>%
+  mutate(
+    STATUS_JUST = replace_na(STATUS_JUST, "Unknown/Not Specified"),
+    list_year = year(first_1a_date),
+    era = case_when(
+      between(list_year, 2016, 2018) ~ "2016-2018",
+      between(list_year, 2019, 2021) ~ "2019-2021",
+      between(list_year, 2022, 2025) ~ "2022-2025",
+      TRUE ~ NA_character_
+    ),
+    era = factor(era, levels = era_levels),
+    time_1a = as.numeric(as.Date(END_DATE) - first_1a_date),
+    event = case_when(
+      death == 1 ~ 1L,
+      transplant == 1 ~ 2L,
+      TRUE ~ 0L
+    ),
+    time_90 = pmin(time_1a, 90),
+    event_90 = if_else(time_1a > 90, 0L, event),
+    event_90 = factor(event_90, levels = c(0, 1, 2))
+  ) %>%
+  filter(!is.na(time_1a), time_1a >= 0, !is.na(era))
+
+
+
+all_1a_indic_90 <- all_1a_base %>%
+  filter(STATUS_JUST %in% indications_to_plot) %>%
+  mutate(indication = STATUS_JUST)
+
+all_1a_overall <- all_1a_base %>%
+  mutate(indication = "All Initial Status 1A")
+
+all_1a_combined <- bind_rows(all_1a_overall, all_1a_indic_90) %>%
+  mutate(indication = factor(indication, levels = indications_combined))
+
+cat("\nN by indication and era:\n")
+all_1a_combined %>%
+  count(indication, era, .drop = FALSE) %>%
+  print(n = Inf)
+
+
+
+gray_test <- function(dat) {
+  dat <- dat %>% filter(!is.na(era), !is.na(time_90))
+  if (n_distinct(dat$era) < 2)
+    return(tibble(p_death = NA_real_, p_tx = NA_real_))
+  
+  tryCatch({
+    fit <- cmprsk::cuminc(
+      ftime = dat$time_90,
+      fstatus = as.integer(as.character(dat$event_90)),
+      group = droplevels(dat$era),
+      cencode = 0
+    )
+    tests <- fit$Tests
+    tibble(
+      p_death = if ("1" %in% rownames(tests)) tests["1", "pv"] else NA_real_,
+      p_tx = if ("2" %in% rownames(tests)) tests["2", "pv"] else NA_real_
+    )
+  }, error = function(e) tibble(p_death = NA_real_, p_tx = NA_real_))
+}
+
+format_gray <- function(p) {
+  if (is.na(p)) return("Gray's p = NA")
+  if (p < 0.001) "Gray's p < 0.001"
+  else sprintf("Gray's p = %.3f", p)
+}
+
+
+gray_pvals_90 <- map_dfr(indications_combined, function(ind) {
+  all_1a_combined %>%
+    filter(indication == ind) %>%
+    gray_test() %>%
+    mutate(indication = ind)
+}) %>%
+  mutate(
+    indication = factor(indication, levels = indications_combined),
+    label_death = vapply(p_death, format_gray, character(1)),
+    label_tx = vapply(p_tx, format_gray, character(1))
+  )
+
+print(gray_pvals_90, n = Inf)
+
+
+cif_indic_era_90 <- map_dfr(indications_combined, function(ind) {
+  dat <- all_1a_combined %>%
+    filter(indication == ind, !is.na(time_90)) %>%
+    mutate(era = droplevels(era))
+  
+  if (nrow(dat) == 0) return(NULL)
+  
+  tryCatch({
+    cif <- tidycmprsk::cuminc(
+      Surv(time_90, event_90) ~ era, data = dat
+    )
+    broom::tidy(cif, times = 0:90) %>%
+      mutate(indication = ind)
+  }, error = function(e) {
+    message("CIF failed for ", ind, ": ", conditionMessage(e))
+    NULL
+  })
+}) %>%
+  mutate(
+    era = factor(sub("^era = ", "", strata), levels = era_levels),
+    indication = factor(indication, levels = indications_combined)
+  )
+
+
+fig_indic_tx_90 <- cif_indic_era_90 %>%
+  filter(outcome == "2") %>%
+  ggplot(aes(time, estimate, color = era, fill = era, group = era)) +
+  geom_ribbon(aes(ymin = conf.low, ymax = conf.high),
+              alpha = 0.15, color = NA) +
+  geom_step(linewidth = 0.9) +
+  geom_text(
+    data = gray_pvals_90 %>%
+      mutate(time = 88, estimate = Inf),
+    aes(x = time, y = estimate, label = label_tx),
+    inherit.aes = FALSE, hjust = 1, vjust = 1.5,
+    size = 3.5, color = "gray30"
+  ) +
+  facet_wrap(~ indication, nrow = 2, scales = "free_y") +
+  scale_color_manual(values = era_colors, name = "Listing Era") +
+  scale_fill_manual(values = era_colors, name = "Listing Era") +
+  scale_x_continuous(limits = c(0, 90), breaks = seq(0, 90, 30)) +
+  scale_y_continuous(labels = scales::percent,
+                     expand = expansion(mult = c(0.01, 0.08))) +
+  labs(x = "Days from Initial Status 1A Listing",
+       y = "Cumulative Incidence of Transplantation") +
+  theme_classic(base_size = 13) +
+  theme(
+    legend.position = "bottom",
+    legend.text = element_text(size = 13),
+    legend.title = element_text(size = 13, face = "bold"),
+    axis.text = element_text(size = 13),
+    axis.title = element_text(face = "bold", size = 13),
+    strip.text = element_text(face = "bold", size = 13),
+    strip.background = element_rect(fill = "gray95", color = "gray80"),
+    panel.grid.major.y = element_line(color = "gray90", linewidth = 0.3)
+  )
+
+print(fig_indic_tx_90)
+
+fig_indic_death_90 <- cif_indic_era_90 %>%
+  filter(outcome == "1") %>%
+  ggplot(aes(time, estimate, color = era, fill = era, group = era)) +
+  geom_ribbon(aes(ymin = conf.low, ymax = conf.high),
+              alpha = 0.15, color = NA) +
+  geom_step(linewidth = 0.9) +
+  geom_text(
+    data = gray_pvals_90 %>%
+      mutate(time = 88, estimate = Inf),
+    aes(x = time, y = estimate, label = label_death),
+    inherit.aes = FALSE, hjust = 1, vjust = 1.5,
+    size = 3.5, color = "gray30"
+  ) +
+  facet_wrap(~ indication, nrow = 2, scales = "free_y") +
+  scale_color_manual(values = era_colors, name = "Listing Era") +
+  scale_fill_manual(values = era_colors, name = "Listing Era") +
+  scale_x_continuous(limits = c(0, 90), breaks = seq(0, 90, 30)) +
+  scale_y_continuous(labels = scales::percent,
+                     expand = expansion(mult = c(0.01, 0.08))) +
+  labs(x = "Days from Initial Status 1A Listing",
+       y = "Cumulative Incidence of Death/Deterioration") +
+  theme_classic(base_size = 13) +
+  theme(
+    legend.position = "bottom",
+    legend.text = element_text(size = 13),
+    legend.title = element_text(size = 13, face = "bold"),
+    axis.text = element_text(size = 13),
+    axis.title = element_text(face = "bold", size = 13),
+    strip.text = element_text(face = "bold", size = 13),
+    strip.background = element_rect(fill = "gray95", color = "gray80"),
+    panel.grid.major.y = element_line(color = "gray90", linewidth = 0.3)
+  )
+
+print(fig_indic_death_90)
+
+
+cif_90_indic <- cif_indic_era_90 %>%
+  filter(time == 90, outcome %in% c("1", "2")) %>%
+  mutate(
+    outcome_label = recode(as.character(outcome),
+                           "1" = "Death/Deterioration",
+                           "2" = "Transplantation"),
+    estimate_pct = 100 * estimate,
+    lower_pct = 100 * conf.low,
+    upper_pct = 100 * conf.high,
+    ci = sprintf("%.1f%% (%.1f–%.1f)",
+                 estimate_pct, lower_pct, upper_pct)
+  )
+
+cat("\n90-day CIF estimates:\n")
+cif_90_indic %>%
+  select(indication, era, outcome_label,
+         estimate_pct, lower_pct, upper_pct) %>%
+  print(n = Inf)
+
+
+table_tx_indic_90 <- cif_90_indic %>%
+  filter(outcome == "2") %>%
+  select(indication, era, ci) %>%
+  pivot_wider(names_from = era, values_from = ci) %>%
+  gt() %>%
+  cols_label(indication = "Initial Status 1A Indication") %>%
+  tab_header(title = "90-Day Cumulative Incidence of Transplantation",
+             subtitle = "By Initial Status 1A Indication and Listing Era")
+
+table_death_indic_90 <- cif_90_indic %>%
+  filter(outcome == "1") %>%
+  select(indication, era, ci) %>%
+  pivot_wider(names_from = era, values_from = ci) %>%
+  gt() %>%
+  cols_label(indication = "Initial Status 1A Indication") %>%
+  tab_header(title = "90-Day Cumulative Incidence of Death/Deterioration",
+             subtitle = "By Initial Status 1A Indication and Listing Era")
+
+table_tx_indic_90
+table_death_indic_90
+
+
+era_pairs <- list(
+  c("2016-2018", "2019-2021"),
+  c("2016-2018", "2022-2025"),
+  c("2019-2021", "2022-2025")
+)
+
+pairwise_gray_indic <- map_dfr(indications_combined, function(ind) {
+  map_dfr(era_pairs, function(pair) {
+    dat <- all_1a_combined %>%
+      filter(indication == ind, era %in% pair) %>%
+      mutate(era = droplevels(era))
+    
+    gray_test(dat) %>%
+      mutate(indication = ind, era1 = pair[1], era2 = pair[2])
+  })
+}) %>%
+  group_by(indication) %>%
+  mutate(
+    p_death_adj = p.adjust(p_death, method = "bonferroni"),
+    p_tx_adj = p.adjust(p_tx, method = "bonferroni")
+  ) %>%
+  ungroup() %>%
+  mutate(indication = factor(indication, levels = indications_combined)) %>%
+  select(indication, era1, era2, p_death, p_death_adj, p_tx, p_tx_adj) %>%
+  arrange(indication, era1, era2)
+
+print(pairwise_gray_indic, n = Inf)
+
+
+
+
+
+
+```
+
+
+``` {r waiting time analysis}
+
+#Figure 1 and Table S10
+
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(gt)
+
+
+all_1a_indic <- all_1a_base %>%
+  filter(STATUS_JUST %in% indications_to_plot) %>%
+  mutate(
+    indication = factor(STATUS_JUST, levels = indications_to_plot)
+  )
+
+wt_by_year <- all_1a_indic %>%
+  filter(!is.na(time_1a), !is.na(list_year))
+
+# Overall includes all initially listed Status 1A candidates
+wt_overall <- all_1a_base %>%
+  filter(!is.na(time_1a), !is.na(list_year)) %>%
+  mutate(indication = "All Initial Status 1A")
+
+#JT Test
+
+set.seed(123)
+
+jt_p <- function(dat) {
+  tryCatch(
+    jonckheere.test(
+      x = dat$time_1a,
+      g = factor(dat$list_year, ordered = TRUE),
+      alternative = "increasing",
+      nperm = 2000
+    )$p.value,
+    error = function(e) NA_real_
+  )
+}
+
+fmt_p <- function(p) {
+  ifelse(is.na(p), "NA",
+         ifelse(p < 0.001, "<0.001", sprintf("%.3f", p)))
+}
+
+jt_overall <- jt_p(wt_overall)
+
+jt_results <- wt_by_year %>%
+  group_by(indication) %>%
+  group_modify(~ tibble(p_jt = jt_p(.x))) %>%
+  ungroup() %>%
+  mutate(p_jt_fmt = fmt_p(p_jt))
+
+cat("Overall JT p-value:", fmt_p(jt_overall), "\n")
+print(jt_results)
+
+
+summarize_wait <- function(dat) {
+  dat %>%
+    group_by(indication, list_year) %>%
+    summarise(
+      median = median(time_1a),
+      q25 = quantile(time_1a, 0.25),
+      q75 = quantile(time_1a, 0.75),
+      .groups = "drop"
+    ) %>%
+    mutate(
+      median_iqr = sprintf(
+        "%.0f (%.0f–%.0f)", median, q25, q75
+      )
+    )
+}
+
+wt_summary <- summarize_wait(wt_by_year)
+overall_summary <- summarize_wait(wt_overall)
+
+wt_wide_indic <- wt_summary %>%
+  select(indication, list_year, median_iqr) %>%
+  pivot_wider(
+    names_from = list_year,
+    values_from = median_iqr,
+    names_prefix = "yr_"
+  ) %>%
+  left_join(
+    jt_results %>% select(indication, p_jt_fmt),
+    by = "indication"
+  )
+
+overall_row <- overall_summary %>%
+  select(indication, list_year, median_iqr) %>%
+  pivot_wider(
+    names_from = list_year,
+    values_from = median_iqr,
+    names_prefix = "yr_"
+  ) %>%
+  mutate(p_jt_fmt = fmt_p(jt_overall))
+
+wt_wide <- bind_rows(overall_row, wt_wide_indic)
+
+
+wt_gt <- wt_wide %>%
+  gt(rowname_col = "indication") %>%
+  tab_header(
+    title = "Waiting Time by Initial Status 1A Indication and Listing Year"
+  ) %>%
+  cols_label(p_jt_fmt = "JT p-value") %>%
+  tab_spanner(
+    label = "Listing Year — Median Wait (IQR)",
+    columns = starts_with("yr_")
+  ) %>%
+  cols_label_with(
+    fn = function(x) gsub("yr_", "", x),
+    columns = starts_with("yr_")
+  ) %>%
+  tab_style(
+    style = list(
+      cell_fill(color = "gray95"),
+      cell_text(weight = "bold")
+    ),
+    locations = cells_stub(rows = "All Initial Status 1A")
+  ) %>%
+  tab_footnote(
+    footnote = "Jonckheere-Terpstra test for increasing waiting-time distributions across listing years.",
+    locations = cells_column_labels(columns = p_jt_fmt)
+  ) %>%
+  opt_table_font(font = "Arial") %>%
+  tab_options(
+    table.font.size = 12,
+    heading.title.font.size = 14,
+    column_labels.font.size = 12,
+    stub.font.size = 12
+  )
+
+print(wt_gt)
+
+
+indic_levels <- c(
+  "All Initial Status 1A",
+  "MCS",
+  "Mechanical Ventilation",
+  "Ductal-Dependent Circulation",
+  "Congenital Heart Disease",
+  "Exception"
+)
+
+indic_colors <- c(
+  "All Initial Status 1A"        = "#79af97",
+  "MCS"                          = "#b24745",
+  "Mechanical Ventilation"       = "#374e55",
+  "Ductal-Dependent Circulation" = "#df8f44",
+  "Congenital Heart Disease"     = "#00a1d5",
+  "Exception"                    = "#6a6599"
+)
+
+indic_shapes <- c(
+  "All Initial Status 1A"        = 16,
+  "MCS"                          = 15,
+  "Mechanical Ventilation"       = 17,
+  "Ductal-Dependent Circulation" = 18,
+  "Congenital Heart Disease"     = 8,
+  "Exception"                    = 4
+)
+
+wt_plot_data <- bind_rows(
+  wt_summary,
+  overall_summary
+) %>%
+  mutate(
+    indication = factor(indication, levels = indic_levels)
+  )
+
+fig_wt_year <- ggplot(
+  wt_plot_data,
+  aes(
+    x = list_year,
+    y = median,
+    color = indication,
+    shape = indication,
+    group = indication
+  )
+) +
+  geom_line(linewidth = 0.9) +
+  geom_point(size = 3) +
+  scale_color_manual(values = indic_colors, name = "Indication") +
+  scale_shape_manual(values = indic_shapes, name = "Indication") +
+  scale_x_continuous(breaks = 2016:2025) +
+  scale_y_continuous(
+    breaks = seq(0, 200, 25),
+    expand = expansion(mult = c(0, 0.05))
+  ) +
+  coord_cartesian(ylim = c(0, 150)) +
+  labs(
+    x = "Listing Year",
+    y = "Median Time From Initial Status 1A Listing (Days)"
+  ) +
+  theme_classic(base_size = 13) +
+  theme(
+    legend.position = "bottom",
+    legend.text = element_text(size = 13),
+    legend.title = element_text(size = 13, face = "bold"),
+    axis.text = element_text(size = 13),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    axis.title = element_text(face = "bold", size = 13),
+    panel.grid.major.y = element_line(
+      color = "gray90",
+      linewidth = 0.3
+    )
+  )
+
+print(fig_wt_year)
+
+
+```
+
+
+
+``` {r hvad analysis}
+
+#Figure S3
+
+library(dplyr)
+library(tidyr)
+library(lubridate)
+library(ggplot2)
+
+hvad_candidate_weights <- analytic_era_2025 %>%
+  select(WL_ID_CODE) %>%
+  distinct() %>%
+  left_join(
+    thoracic_data %>%
+      select(WL_ID_CODE, INIT_WGT_KG_CALC) %>%
+      distinct(WL_ID_CODE, .keep_all = TRUE),
+    by = "WL_ID_CODE"
+  )
+
+stopifnot(
+  nrow(hvad_candidate_weights) ==
+    n_distinct(hvad_candidate_weights$WL_ID_CODE)
+)
+
+
+hvad_implants <- ped_mcs_analytic %>%
+  inner_join(
+    hvad_candidate_weights,
+    by = "WL_ID_CODE"
+  ) %>%
+  mutate(
+    IMPLANT_DATE = as.Date(IMPLANT_DATE),
+    implant_year = year(IMPLANT_DATE),
+    
+    weight_group = case_when(
+      INIT_WGT_KG_CALC < 10 ~ "<10 kg",
+      INIT_WGT_KG_CALC >= 10 &
+        INIT_WGT_KG_CALC < 25 ~ "10-24.9 kg",
+      INIT_WGT_KG_CALC >= 25 ~ ">=25 kg",
+      TRUE ~ NA_character_
+    ),
+    
+    # Standardize device brand names
+    lvad_brand_clean = tolower(trimws(
+      coalesce(as.character(LVAD_BRAND), "")
+    )),
+    
+    vad_brand_clean = tolower(trimws(
+      coalesce(as.character(VAD_BRAND), "")
+    )),
+    
+    device = case_when(
+      lvad_brand_clean %in% c(
+        "heartware hvad"
+      ) |
+        vad_brand_clean %in% c(
+          "heartware hvad"
+        ) ~ "HeartWare HVAD",
+      
+      lvad_brand_clean %in% c(
+        "heartmate iii",
+        "heartmate 3"
+      ) |
+        vad_brand_clean %in% c(
+          "heartmate iii",
+          "heartmate 3"
+        ) ~ "HeartMate 3",
+      
+      device_group %in% c(
+        "Berlin Heart - Left",
+        "Berlin Heart - Right",
+        "Berlin Heart - Single"
+      ) ~ "Berlin Heart EXCOR",
+      
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  filter(
+    !is.na(device),
+    !is.na(weight_group),
+    !is.na(IMPLANT_DATE),
+    IMPLANT_DATE >= as.Date("2016-01-01"),
+    IMPLANT_DATE <= as.Date("2024-12-31")
+  ) %>%
+  arrange(
+    WL_ID_CODE,
+    implant_year,
+    device,
+    IMPLANT_DATE
+  ) %>%
+  distinct(
+    WL_ID_CODE,
+    implant_year,
+    device,
+    .keep_all = TRUE
+  ) %>%
+  mutate(
+    weight_group = factor(
+      weight_group,
+      levels = c(
+        "<10 kg",
+        "10-24.9 kg",
+        ">=25 kg"
+      )
+    ),
+    device = factor(
+      device,
+      levels = c(
+        "Berlin Heart EXCOR",
+        "HeartMate 3",
+        "HeartWare HVAD"
+      )
+    )
+  )
+
+
+implant_annual <- hvad_implants %>%
+  count(
+    implant_year,
+    device,
+    name = "n_candidates"
+  ) %>%
+  complete(
+    implant_year = 2016:2024,
+    device,
+    fill = list(n_candidates = 0)
+  ) %>%
+  arrange(
+    implant_year,
+    device
+  )
+
+cat("\nANNUAL DEVICE IMPLANTATION COUNTS:\n")
+
+print(
+  implant_annual,
+  n = Inf,
+  width = Inf
+)
+
+
+implant_by_weight <- hvad_implants %>%
+  count(
+    implant_year,
+    weight_group,
+    device,
+    name = "n_candidates"
+  ) %>%
+  complete(
+    implant_year = 2016:2024,
+    weight_group,
+    device,
+    fill = list(n_candidates = 0)
+  ) %>%
+  arrange(
+    weight_group,
+    implant_year,
+    device
+  )
+
+cat("\nANNUAL IMPLANTATIONS BY WEIGHT:\n")
+
+print(
+  implant_by_weight,
+  n = Inf,
+  width = Inf
+)
+
+
+withdrawal_labels <- tibble(
+  weight_group = factor(
+    c(
+      "<10 kg",
+      "10-24.9 kg",
+      ">=25 kg"
+    ),
+    levels = levels(hvad_implants$weight_group)
+  ),
+  x = 2021,
+  y = Inf,
+  label = "June 2021"
+)
+
+fig_implant_weight <- implant_by_weight %>%
+  ggplot(
+    aes(
+      x = implant_year,
+      y = n_candidates,
+      color = device
+    )
+  ) +
+  geom_line(
+    linewidth = 1.1
+  ) +
+  geom_point(
+    size = 2.3
+  ) +
+  
+  # June 2021 HVAD withdrawal marker
+  geom_vline(
+    xintercept = 2021,
+    linetype = "dashed",
+    color = "gray40",
+    linewidth = 0.6
+  ) +
+  
+  # Label withdrawal in each panel
+  geom_text(
+    data = withdrawal_labels,
+    aes(
+      x = x,
+      y = y,
+      label = label
+    ),
+    inherit.aes = FALSE,
+    angle = 90,
+    hjust = 1.1,
+    vjust = -0.5,
+    size = 4.5,
+    color = "gray40"
+  ) +
+  
+  # Three weight categories only
+  facet_wrap(
+    ~ weight_group,
+    scales = "free_y",
+    nrow = 1,
+    drop = TRUE
+  ) +
+  
+  scale_x_continuous(
+    breaks = 2016:2024
+  ) +
+  
+  scale_color_manual(
+    values = c(
+      "Berlin Heart EXCOR" = "#374e55",
+      "HeartMate 3" = "#df8f44",
+      "HeartWare HVAD" = "#00a1d5"
+    ),
+    drop = FALSE
+  ) +
+  
+  scale_y_continuous(
+    expand = expansion(
+      mult = c(0.02, 0.12)
+    )
+  ) +
+  
+  labs(
+    x = "Calendar Year of Device Implantation",
+    y = "Candidates Receiving Device, n",
+    color = "Device"
+    #title = "Pediatric MCS Implantation Trends, 2016–2024"
+  ) +
+  
+  theme_classic(base_size = 13) +
+  
+  theme(
+    # Axis titles
+    axis.title.x = element_text(size = 13),
+    axis.title.y = element_text(size = 13),
+    
+    # Axis tick labels
+    axis.text.x = element_text(
+      size = 13,
+      angle = 45,
+      hjust = 1
+    ),
+    axis.text.y = element_text(size = 13),
+    
+    # Facet titles (<10 kg, 10–24.9 kg, ≥25 kg)
+    strip.background = element_rect(
+      fill = "white",
+      color = "black"
+    ),
+    strip.text = element_text(
+      face = "bold",
+      size = 13
+    ),
+    
+    # Legend
+    legend.title = element_text(size = 13),
+    legend.text = element_text(size = 13),
+    legend.position = "right",
+    
+    # Plot title, if enabled
+    plot.title = element_text(
+      face = "bold",
+      size = 13
+    )
+  )
+
+print(fig_implant_weight)
+
+
+```
+
+
+``` {r table 1}
+
+
+library(dplyr)
+library(tidyr)
+library(lubridate)
+library(gtsummary)
+library(gt)
+library(purrr)
+
+
+
+ped_cands_snap <- thoracic_data %>%
+  filter(
+    WL_ORG == "HR",
+    INIT_AGE < 18,
+    as.Date(INIT_DATE) <= mdy("06-30-2025")
+  ) %>%
+  mutate(
+    INIT_DATE = as.Date(INIT_DATE),
+    END_DATE = as.Date(END_DATE)
+  ) %>%
+  dplyr::select(
+    WL_ID_CODE,
+    INIT_DATE,
+    END_DATE,
+    REM_CD
+  )
+
+
+ped_hx_snap <- thoracic_wlhistory_data %>%
+  filter(WL_ID_CODE %in% ped_cands_snap$WL_ID_CODE) %>%
+  mutate(CHG_DATE = as.Date(CHG_DATE)) %>%
+  left_join(
+    ped_cands_snap %>%
+      dplyr::select(WL_ID_CODE, END_DATE),
+    by = "WL_ID_CODE"
+  ) %>%
+  arrange(WL_ID_CODE, CHG_DATE) %>%
+  group_by(WL_ID_CODE) %>%
+  mutate(
+    CHG_END_DATE = lead(CHG_DATE),
+    CHG_END_DATE = if_else(
+      is.na(CHG_END_DATE),
+      END_DATE,
+      CHG_END_DATE
+    )
+  ) %>%
+  ungroup()
+
+
+initial_status <- ped_hx_snap %>%
+  group_by(WL_ID_CODE) %>%
+  slice_min(
+    CHG_DATE,
+    n = 1,
+    with_ties = FALSE
+  ) %>%
+  ungroup() %>%
+  mutate(
+    initial_status = factor(
+      case_when(
+        UNOS_CAND_STAT_CD == 2010 ~ "Status 1A",
+        UNOS_CAND_STAT_CD == 2020 ~ "Status 1B",
+        UNOS_CAND_STAT_CD == 2030 ~ "Status 2",
+        UNOS_CAND_STAT_CD == 2999 ~ "Inactive",
+        TRUE ~ NA_character_
+      ),
+      levels = c(
+        "Status 1A",
+        "Status 1B",
+        "Status 2",
+        "Inactive"
+      )
+    )
+  ) %>%
+  dplyr::select(
+    WL_ID_CODE,
+    initial_status
+  )
+
+
+device_ever_flags <- ped_mcs_analytic %>%
+  filter(
+    WL_ID_CODE %in% analytic_era_2025$WL_ID_CODE
+  ) %>%
+  group_by(WL_ID_CODE) %>%
+  summarise(
+    has_ecmo = any(
+      device_group == "ECMO"
+    ),
+
+    has_bh = any(
+      device_group %in% c(
+        "Berlin Heart - Left",
+        "Berlin Heart - Right",
+        "Berlin Heart - Single"
+      )
+    ),
+
+    has_bivad = any(
+      device_group %in% c(
+        "Right VAD",
+        "Single VAD (SVAD)"
+      )
+    ),
+
+    has_perc = any(
+      device_group == "Percutaneous LVAD"
+    ),
+
+    has_ndlvad = any(
+      device_group == "Non-Dischargeable LVAD"
+    ),
+
+    has_dlvad = any(
+      device_group == "Durable LVAD"
+    ),
+
+    has_other = any(
+      device_group == "Other MCS"
+    ),
+
+    .groups = "drop"
+  )
+
+
+
+table1_data <- analytic_era_2025 %>%
+
+  left_join(
+    thoracic_data %>%
+      mutate(
+        WL_ID_CODE = as.numeric(WL_ID_CODE)
+      ) %>%
+      dplyr::select(
+        WL_ID_CODE,
+        INIT_AGE,
+        GENDER,
+        ETHCAT,
+        ABO,
+        INIT_WGT_KG_CALC,
+        TCR_DGN,
+
+        # Additional clinical severity variables
+        VENTILATOR_TCR,
+        INOTROPES_TCR,
+        DIAL_TY_TCR,
+        CPRA
+      ),
+    by = "WL_ID_CODE"
+  ) %>%
+
+  left_join(
+    initial_status,
+    by = "WL_ID_CODE"
+  ) %>%
+
+  left_join(
+    device_ever_flags,
+    by = "WL_ID_CODE"
+  ) %>%
+
+  mutate(
+
+    #Demographics
+
+    sex = factor(
+      case_when(
+        GENDER == "M" ~ "Male",
+        GENDER == "F" ~ "Female",
+        TRUE ~ NA_character_
+      ),
+      levels = c("Male", "Female")
+    ),
+
+    race = factor(
+      case_when(
+        ETHCAT == 1 ~ "White",
+        ETHCAT == 2 ~ "Black",
+        ETHCAT == 4 ~ "Hispanic/Latino",
+        ETHCAT == 5 ~ "Asian",
+        TRUE ~ "Other"
+      ),
+      levels = c(
+        "White",
+        "Black",
+        "Hispanic/Latino",
+        "Asian",
+        "Other"
+      )
+    ),
+
+    age_group = factor(
+      case_when(
+        INIT_AGE < 1 ~ "<1 Year",
+        INIT_AGE >= 1 & INIT_AGE < 5 ~ "1-4 Years",
+        INIT_AGE >= 5 & INIT_AGE < 12 ~ "5-11 Years",
+        INIT_AGE >= 12 ~ ">11 Years"
+      ),
+      levels = c(
+        "<1 Year",
+        "1-4 Years",
+        "5-11 Years",
+        ">11 Years"
+      )
+    ),
+
+    blood_type = factor(
+      case_when(
+        ABO %in% c("A", "A1", "A2") ~ "A",
+        ABO %in% c("A1B", "A2B", "AB") ~ "AB",
+        TRUE ~ ABO
+      ),
+      levels = c("O", "A", "B", "AB")
+    ),
+
+    wgt_cat = factor(
+      case_when(
+        INIT_WGT_KG_CALC < 10 ~ "<10 kg",
+        INIT_WGT_KG_CALC >= 10 &
+          INIT_WGT_KG_CALC < 25 ~ "10-25 kg",
+        INIT_WGT_KG_CALC >= 25 ~ ">25 kg"
+      ),
+      levels = c(
+        "<10 kg",
+        "10-25 kg",
+        ">25 kg"
+      )
+    ),
+
+
+    #Primary diagnosis
+
+    diagnosis = factor(
+      case_when(
+        TCR_DGN > 999 & TCR_DGN < 1007 ~
+          "Dilated Cardiomyopathy",
+
+        TCR_DGN > 1049 & TCR_DGN < 1100 ~
+          "Restrictive Cardiomyopathy",
+
+        TCR_DGN == 1207 ~
+          "CHD - With Surgery",
+
+        TCR_DGN %in% c(1203, 1205, 1206) ~
+          "CHD - No Surgery/Unknown",
+
+        TCR_DGN == 1201 ~
+          "Hypertrophic Cardiomyopathy",
+
+        TCR_DGN >= 1100 & TCR_DGN <= 1199 ~
+          "Re-Heart Transplant",
+
+        TRUE ~ "Other"
+      ),
+      levels = c(
+        "Dilated Cardiomyopathy",
+        "CHD - With Surgery",
+        "CHD - No Surgery/Unknown",
+        "Restrictive Cardiomyopathy",
+        "Hypertrophic Cardiomyopathy",
+        "Re-Heart Transplant",
+        "Other"
+      )
+    ),
+
+    #Mechanical ventilation at registration
+    mechanical_ventilation = factor(
+      case_when(
+        VENTILATOR_TCR == 1 ~ "Yes",
+        VENTILATOR_TCR == 0 ~ "No",
+        TRUE ~ NA_character_
+      ),
+      levels = c("Yes", "No")
+    ),
+
+    #Inotropic support at registration
+    inotropic_support = factor(
+      case_when(
+        INOTROPES_TCR == 1 ~ "Yes",
+        INOTROPES_TCR == 0 ~ "No",
+        TRUE ~ NA_character_
+      ),
+      levels = c("Yes", "No")
+    ),
+
+    dialysis_at_listing = factor(
+      case_when(
+        DIAL_TY_TCR == 1 ~ "No",
+        DIAL_TY_TCR %in% c(2, 3, 999) ~ "Yes",
+        DIAL_TY_TCR == 998 | is.na(DIAL_TY_TCR) ~
+          "Unknown/Missing",
+        TRUE ~ "Unknown/Missing"
+      ),
+      levels = c(
+        "Yes",
+        "No",
+        "Unknown/Missing"
+      )
+    ),
+
+    cpra_category = factor(
+      case_when(
+        is.na(CPRA) ~ "Missing",
+
+        CPRA == 0 ~ "0%",
+
+        CPRA > 0 & CPRA < 80 ~ "1-79%",
+
+        CPRA >= 80 & CPRA < 98 ~ "80-97%",
+
+        CPRA >= 98 & CPRA <= 100 ~ "98-100%",
+
+        TRUE ~ "Missing"
+      ),
+      levels = c(
+        "0%",
+        "1-79%",
+        "80-97%",
+        "98-100%",
+        "Missing"
+      )
+    ),
+
+    across(
+      starts_with("has_"),
+      ~ replace_na(., FALSE)
+    )
+  )
+
+table1_data %>%
+  count(era) %>%
+  print()
+
+stopifnot(
+  nrow(table1_data) == 6088,
+  n_distinct(table1_data$WL_ID_CODE) == 6088
+)
+
+cat("\nCLINICAL SEVERITY CODING CHECK:\n")
+
+table1_data %>%
+  group_by(era) %>%
+  summarise(
+    n = n(),
+
+    ventilated = sum(
+      mechanical_ventilation == "Yes",
+      na.rm = TRUE
+    ),
+
+    on_inotropes = sum(
+      inotropic_support == "Yes",
+      na.rm = TRUE
+    ),
+
+    dialysis = sum(
+      dialysis_at_listing == "Yes"
+    ),
+
+    cpra_missing = sum(
+      cpra_category == "Missing"
+    ),
+
+    .groups = "drop"
+  ) %>%
+  print()
+
+
+table1 <- table1_data %>%
+
+  dplyr::select(
+    era,
+
+    # Demographics
+    age_group,
+    sex,
+    race,
+    wgt_cat,
+    blood_type,
+
+    # Diagnosis and initial listing status
+    diagnosis,
+    initial_status,
+
+    # Clinical severity
+    mechanical_ventilation,
+    inotropic_support,
+    dialysis_at_listing,
+    cpra_category,
+
+    # MCS: ever supported
+    has_ecmo,
+    has_bh,
+    has_bivad,
+    has_perc,
+    has_ndlvad,
+    has_dlvad,
+    has_other
+  ) %>%
+
+  tbl_summary(
+    by = era,
+    missing = "ifany",
+    missing_text = "Missing",
+
+    digits = list(
+      all_categorical() ~ c(0, 1)
+    ),
+
+    label = list(
+      age_group ~ "Age at Listing",
+      sex ~ "Sex",
+      race ~ "Race",
+      wgt_cat ~ "Weight",
+      blood_type ~ "Blood Type",
+      diagnosis ~ "Primary Diagnosis",
+      initial_status ~ "Status at Initial Listing",
+
+      mechanical_ventilation ~
+        "Mechanical Ventilation at Listing",
+
+      inotropic_support ~
+        "Inotropic Support at Listing",
+
+      dialysis_at_listing ~
+        "Dialysis at Listing",
+
+      cpra_category ~
+        "Calculated Panel-Reactive Antibody (cPRA)",
+
+      has_ecmo ~ "MCS: ECMO",
+      has_bh ~ "MCS: Berlin Heart EXCOR",
+      has_bivad ~
+        "MCS: Right/Single/Biventricular Support",
+      has_perc ~ "MCS: Percutaneous LVAD",
+      has_ndlvad ~ "MCS: Non-Dischargeable LVAD",
+      has_dlvad ~ "MCS: Durable LVAD",
+      has_other ~ "MCS: Other"
+    )
+  ) %>%
+
+  add_p(
+    test.args = all_tests("chisq.test") ~
+      list(workspace = 2e7)
+  ) %>%
+
+  add_overall()
+
+
+# Display Table 1
+table1 %>%
+  as_gt()
+
+
+
+
+
+just_1a_snap <- thoracic_stat1a %>%
+  filter(
+    WL_ID_CODE %in% ped_cands_snap$WL_ID_CODE
+  ) %>%
+  mutate(
+    UPGRADE_EXTDATE = as.Date(UPGRADE_EXTDATE),
+    exc_1a = REQ6_CRITERIA_NOT_MET,
+
+    STATUS_JUST = case_when(
+      REQ1_CONTINUOUS_VENTILATION == 1 ~
+        "Mechanical Ventilation",
+
+      REQ3_DUCTAL_DEPENDENCY == 1 ~
+        "Ductal-Dependent Circulation",
+
+      REQ4_CHD_DIAGNOSIS == 1 ~
+        "Congenital Heart Disease",
+
+      REQ5_CIRCULATORY_DEVICE == 1 |
+        REQ2_BALLOONPUMP == 1 ~
+        "MCS",
+
+      REQ6_CRITERIA_NOT_MET == 1 ~
+        "1A Exception",
+
+      TRUE ~
+        "Unknown/Not Specified"
+    )
+  ) %>%
+  dplyr::select(
+    WL_ID_CODE,
+    UPGRADE_EXTDATE,
+    exc_1a,
+    STATUS_JUST,
+    REQ5_CIRCULATORY_DEVICE,
+    REQ2_BALLOONPUMP
+  )
+
+
+initial_1a_date <- ped_hx_snap %>%
+  group_by(WL_ID_CODE) %>%
+  slice_min(
+    CHG_DATE,
+    n = 1,
+    with_ties = FALSE
+  ) %>%
+  ungroup() %>%
+  filter(
+    UNOS_CAND_STAT_CD == 2010
+  ) %>%
+  dplyr::select(
+    WL_ID_CODE,
+    init_1a_date = CHG_DATE
+  )
+
+initial_1a_indication <- initial_1a_date %>%
+  left_join(
+    just_1a_snap,
+    by = "WL_ID_CODE",
+    relationship = "one-to-many"
+  ) %>%
+  group_by(
+    WL_ID_CODE,
+    init_1a_date
+  ) %>%
+  arrange(
+    UPGRADE_EXTDATE,
+    .by_group = TRUE
+  ) %>%
+  summarise(
+    init_1a_just = {
+      before <- STATUS_JUST[
+        !is.na(UPGRADE_EXTDATE) &
+          UPGRADE_EXTDATE <= init_1a_date[1]
+      ]
+
+      if (length(before) > 0) {
+        tail(before, 1)
+      } else if (sum(!is.na(STATUS_JUST)) > 0) {
+        STATUS_JUST[!is.na(STATUS_JUST)][1]
+      } else {
+        NA_character_
+      }
+    },
+    .groups = "drop"
+  ) %>%
+  dplyr::select(
+    WL_ID_CODE,
+    init_1a_just
+  ) %>%
+  mutate(
+    WL_ID_CODE = as.numeric(WL_ID_CODE)
+  )
+
+analytic_era_2025 %>%
+  dplyr::select(WL_ID_CODE) %>%
+  inner_join(
+    initial_1a_indication,
+    by = "WL_ID_CODE"
+  ) %>%
+  count(
+    init_1a_just,
+    name = "n"
+  ) %>%
+  mutate(
+    pct = round(
+      100 * n / sum(n),
+      1
+    )
+  ) %>%
+  arrange(desc(n)) %>%
+  print(n = Inf)
+
+```
+
+
+``` {r severity by status 1a}
+
+#Table S5
+
+library(dplyr)
+library(gtsummary)
+library(gt)
+
+
+status1a_severity <- table1_data %>%
+  filter(initial_status == "Status 1A")
+
+cat("\nInitial Status 1A candidates by era:\n")
+
+status1a_severity %>%
+  count(era) %>%
+  print()
+
+table_status1a_severity <- status1a_severity %>%
+  dplyr::select(
+    era,
+    mechanical_ventilation,
+    inotropic_support,
+    dialysis_at_listing,
+    cpra_category
+  ) %>%
+  tbl_summary(
+    by = era,
+    missing = "ifany",
+    missing_text = "Missing",
+    digits = list(
+      all_categorical() ~ c(0, 1)
+    ),
+    label = list(
+      mechanical_ventilation ~ "Mechanical Ventilation",
+      inotropic_support ~ "Inotropic Support",
+      dialysis_at_listing ~ "Dialysis",
+      cpra_category ~ "Calculated Panel-Reactive Antibody (cPRA)"
+    )
+  ) %>%
+  add_p(
+    test.args = all_tests("chisq.test") ~
+      list(workspace = 2e7)
+  ) %>%
+  add_overall()
+
+# Display
+as_gt(table_status1a_severity)
+
+```
+
+``` {r table by device}
+#Table S7
+
+device_at_initial_listing <- analytic_era_2025 %>%
+  distinct(WL_ID_CODE, INIT_DATE) %>%
+  mutate(
+    INIT_DATE = as.Date(INIT_DATE),
+    device_final = map2_chr(
+      WL_ID_CODE, INIT_DATE,
+      ~ classify_device_analytic(dt = .y, wl_ids = .x) %>%
+        pull(device_final)
+    )
+  ) %>%
+  select(WL_ID_CODE, device_initial = device_final)
+
+cat("Device distribution at initial listing:\n")
+device_at_initial_listing %>%
+  count(device_initial, sort = TRUE) %>%
+  print(n = Inf)
+
+device_levels <- c(
+  "VA-ECMO",
+  "Berlin Heart EXCOR",
+  "Right/Single/Biventricular Support",
+  "Non-Dischargeable LVAD",
+  "Durable LVAD",
+  "Other MCS",
+  "No MCS"
+)
+
+table_device_data <- table1_data %>%
+  left_join(device_at_initial_listing, by = "WL_ID_CODE") %>%
+  mutate(
+    device_initial = factor(
+      replace_na(device_initial, "No MCS"),
+      levels = device_levels
+    )
+  )
+
+stopifnot(
+  nrow(table_device_data) == nrow(table1_data),
+  !anyNA(table_device_data$device_initial)
+)
+
+
+etable5 <- table_device_data %>%
+  select(
+    device_initial, age_group, sex, race, wgt_cat,
+    blood_type, diagnosis, initial_status
+  ) %>%
+  tbl_summary(
+    by = device_initial,
+    missing = "ifany",
+    missing_text = "Missing",
+    digits = list(all_categorical() ~ c(0, 1)),
+    label = list(
+      age_group ~ "Age at Listing",
+      sex ~ "Sex",
+      race ~ "Race",
+      wgt_cat ~ "Weight",
+      blood_type ~ "Blood Type",
+      diagnosis ~ "Primary Diagnosis",
+      initial_status ~ "Status at Initial Listing"
+    )
+  ) %>%
+  add_p(
+    test = list(all_categorical() ~ "fisher.test"),
+    test.args = all_categorical() ~
+      list(simulate.p.value = TRUE, B = 10000)
+  ) %>%
+  add_overall() %>%
+  as_gt() %>%
+  tab_header(
+    title = "Baseline Characteristics by Device Type at Initial Listing",
+    subtitle = paste0(
+      "Device classification reflects support active ",
+      "on the date of initial waitlist listing"
+    )
+  )
+
+etable5
+
+```
+
+
+
+
+``` {r berlin heart breakdown}
+#Table S8
+
+library(dplyr)
+library(gtsummary)
+library(gt)
+
+
+berlin_subtype_initial <- ped_mcs_analytic %>%
+  filter(
+    WL_ID_CODE %in% analytic_era_2025$WL_ID_CODE,
+    device_group %in% c(
+      "Berlin Heart - Left",
+      "Berlin Heart - Right",
+      "Berlin Heart - Single"
+    ),
+    !is.na(IMPLANT_DATE)
+  ) %>%
+  mutate(IMPLANT_DATE = as.Date(IMPLANT_DATE)) %>%
+  group_by(WL_ID_CODE) %>%
+  mutate(
+    first_berlin_date = min(IMPLANT_DATE)
+  ) %>%
+  filter(IMPLANT_DATE == first_berlin_date) %>%
+  summarise(
+    first_berlin_date = first(first_berlin_date),
+    has_left = any(device_group == "Berlin Heart - Left"),
+    has_right = any(device_group == "Berlin Heart - Right"),
+    has_single = any(device_group == "Berlin Heart - Single"),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    berlin_subtype_initial = case_when(
+      has_single ~ "Berlin Heart - SVAD",
+      has_left & has_right ~ "Berlin Heart - BiVAD",
+      has_right ~ "Berlin Heart - RVAD",
+      has_left ~ "Berlin Heart - LVAD",
+      TRUE ~ NA_character_
+    ),
+    mixed_single_config = has_single & (has_left | has_right)
+  )
+
+cat("\n=== INITIAL BERLIN HEART CONFIGURATIONS ===\n")
+
+berlin_subtype_initial %>%
+  count(berlin_subtype_initial, sort = TRUE) %>%
+  print(n = Inf)
+
+cat("\nMixed single-ventricle and left/right records:",
+    sum(berlin_subtype_initial$mixed_single_config), "\n")
+
+
+physiology_data <- thoracic_data %>%
+  filter(WL_ID_CODE %in% berlin_subtype_initial$WL_ID_CODE) %>%
+  select(
+    WL_ID_CODE,
+    SINGLE_VENT_PHYSIOLOGY_TCR,
+    PRIOR_CONGEN_TCR
+  ) %>%
+  distinct(WL_ID_CODE, .keep_all = TRUE)
+
+cat("\n=== RAW PHYSIOLOGY VALUES ===\n")
+
+physiology_data %>%
+  count(SINGLE_VENT_PHYSIOLOGY_TCR, sort = TRUE) %>%
+  print(n = Inf)
+
+berlin_levels <- c(
+  "Berlin Heart - LVAD",
+  "Berlin Heart - BiVAD",
+  "Berlin Heart - RVAD",
+  "Berlin Heart - SVAD"
+)
+
+table_berlin_subtype_data <- table1_data %>%
+  inner_join(
+    berlin_subtype_initial %>%
+      select(WL_ID_CODE, first_berlin_date,
+             berlin_subtype_initial, mixed_single_config),
+    by = "WL_ID_CODE"
+  ) %>%
+  left_join(physiology_data, by = "WL_ID_CODE") %>%
+  mutate(
+    berlin_subtype_initial = factor(
+      berlin_subtype_initial,
+      levels = berlin_levels
+    ),
+    single_ventricle = case_when(
+      toupper(trimws(as.character(SINGLE_VENT_PHYSIOLOGY_TCR))) %in%
+        c("Y", "YES", "1") ~ "Yes",
+
+      toupper(trimws(as.character(SINGLE_VENT_PHYSIOLOGY_TCR))) %in%
+        c("N", "NO", "0") ~ "No",
+
+      TRUE ~ "Unknown/Not Available"
+    ),
+    single_ventricle = factor(
+      single_ventricle,
+      levels = c("Yes", "No", "Unknown/Not Available")
+    )
+  )
+
+# Ensure no candidate is lost due to unmatched factor levels.
+stopifnot(
+  !anyNA(table_berlin_subtype_data$berlin_subtype_initial),
+  nrow(table_berlin_subtype_data) ==
+    nrow(berlin_subtype_initial)
+)
+
+cat("\nCandidates in eTable 6:",
+    n_distinct(table_berlin_subtype_data$WL_ID_CODE), "\n")
+
+cat("\n=== PHYSIOLOGY BY EXCOR CONFIGURATION ===\n")
+
+table_berlin_subtype_data %>%
+  count(berlin_subtype_initial, single_ventricle) %>%
+  print(n = Inf)
+
+cat("\n=== PHYSIOLOGY BY PRIOR CONGENITAL SURGERY ===\n")
+
+table_berlin_subtype_data %>%
+  count(PRIOR_CONGEN_TCR, single_ventricle) %>%
+  print(n = Inf)
+
+set.seed(123)
+
+etable6 <- table_berlin_subtype_data %>%
+  select(
+    berlin_subtype_initial,
+    age_group,
+    wgt_cat,
+    diagnosis,
+    single_ventricle
+  ) %>%
+  tbl_summary(
+    by = berlin_subtype_initial,
+    missing = "ifany",
+    digits = list(all_categorical() ~ c(0, 1)),
+    label = list(
+      age_group ~ "Age at Listing",
+      wgt_cat ~ "Weight at Listing",
+      diagnosis ~ "Primary Diagnosis",
+      single_ventricle ~ "Documented Single-Ventricle Physiology"
+    )
+  ) %>%
+  add_p(
+    include = c(age_group, wgt_cat, diagnosis),
+    test = list(all_categorical() ~ "fisher.test"),
+    test.args = all_categorical() ~ list(
+      simulate.p.value = TRUE,
+      B = 10000
+    )
+  ) %>%
+  add_overall() %>%
+  as_gt() %>%
+  tab_header(
+    title = "Characteristics by Initial Berlin Heart EXCOR Configuration",
+    subtitle = "First recorded EXCOR configuration during waitlisting"
+  ) %>%
+  tab_source_note(
+    source_note = paste0(
+      "Age, weight, and diagnosis were assessed at initial waitlist ",
+      "listing. EXCOR configuration was determined from the earliest ",
+      "recorded implantation date. Single-ventricle physiology was ",
+      "recorded only among candidates with prior congenital heart ",
+      "surgery; unknown or unavailable values were retained as a ",
+      "separate category. P-values were not calculated for physiology ",
+      "because of substantial structural missingness."
+    )
+  ) %>%
+  opt_table_font(font = "Arial") %>%
+  tab_options(
+    table.font.size = 12,
+    heading.title.font.size = 14,
+    column_labels.font.size = 12,
+    stub.font.size = 12
+  )
+
+etable6
+
+```
+
+
+``` {r extra snapshot figure}
+
+#Figure S2
+
+status_prop_data <- summary_results %>%
+  mutate(
+    `Status 1A` = 100 * n_1a / n_total,
+    `Status 1B` = 100 * n_1b / n_total,
+    `Status 2`  = 100 * n_2 / n_total
+  ) %>%
+  select(snapshot_date, `Status 1A`, `Status 1B`, `Status 2`) %>%
+  pivot_longer(
+    cols = -snapshot_date,
+    names_to = "status",
+    values_to = "percentage"
+  ) %>%
+  mutate(
+    status = factor(
+      status,
+      levels = c("Status 1A", "Status 1B", "Status 2")
+    )
+  )
+
+status_colors <- c(
+  "Status 1A" = "#b24745",
+  "Status 1B" = "#df8f44",
+  "Status 2"  = "#374e55"
+)
+
+fig_status_prop <- ggplot(
+  status_prop_data,
+  aes(x = snapshot_date, y = percentage, color = status)
+) +
+  geom_line(linewidth = 1) +
+  scale_color_manual(values = status_colors, name = "Allocation Status") +
+  scale_y_continuous(
+    labels = function(x) paste0(x, "%"),
+    limits = c(0, 100)
+  ) +
+  labs(
+    x = "Year",
+    y = "Proportion of Active Pediatric Waitlist"
+  ) +
+  theme_classic(base_size = 13) +
+  theme(
+  legend.position = "bottom",
+  text = element_text(size = 13),
+  axis.title = element_text(size = 13, face = "bold"),
+  axis.text = element_text(size = 13),
+  legend.title = element_text(size = 13, face = "bold"),
+  legend.text = element_text(size = 13),
+  plot.title = element_text(size = 13, face = "bold"),
+  plot.subtitle = element_text(size = 13),
+  plot.caption = element_text(size = 13),
+  strip.text = element_text(size = 13, face = "bold")
+)
+
+print(fig_status_prop)
+
+```
