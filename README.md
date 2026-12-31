@@ -1,9 +1,10 @@
 This repository contains all statistical code used in the manuscript “Loss of Acuity-Based Priority in U.S. Pediatric Heart Transplantation,” published in JACC: Heart Failure. All analyses, figures, and tables presented in the manuscript and supplementary materials can be reproduced using the files provided in this repository.
 
-*Data Availability
+*Data Availability*
 All analyses were conducted using the 2026 Q2 release of the Organ Procurement and Transplantation Network (OPTN) Standard Transplant Analysis and Research (STAR) files, which can be requested through the OPTN data request portal. Researchers will also require access to ptr_hrhl.sas7bdat, a supplemental OPTN file containing donor heart match runs. Access to these data requires prior institutional review board (IRB) approval and a data use agreement with the OPTN.
 
-*Instructions for Reproducing the Analyses
+*Instructions for Reproducing the Analyses*
+
 Run the following files in sequence.
 
 pediatric_heart_tx_mcs.Rmd
